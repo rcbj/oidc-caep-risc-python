@@ -335,3 +335,128 @@ def test_calls_the_transmitter_with_dpop_proofs():
         receiver.verify("x")
     finally:
         stub["close"]()
+
+
+def _start_subject_transmitter(answers):
+    """A transmitter with Add and Remove Subject endpoints. answers maps a person's sub to the
+    status its Add Subject call gets (default 200); 0 closes the connection."""
+    calls = []
+    state = {"base": ""}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _out(self, status, body=None):
+            raw = b"" if body is None else json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(raw)))
+            self.end_headers()
+            if raw:
+                self.wfile.write(raw)
+
+        def _handle(self):
+            length = int(self.headers.get("content-length") or 0)
+            text = self.rfile.read(length).decode() if length else ""
+            path = urlsplit(self.path).path
+            base = state["base"]
+            if path == "/.well-known/ssf-configuration":
+                return self._out(200, {
+                    "issuer": base, "jwks_uri": f"{base}/jwks", "configuration_endpoint": f"{base}/ssf/stream",
+                    "add_subject_endpoint": f"{base}/ssf/subjects:add",
+                    "remove_subject_endpoint": f"{base}/ssf/subjects:remove",
+                    "delivery_methods_supported": ["urn:ietf:rfc:8936"],
+                })
+            if path == "/jwks":
+                return self._out(200, {"keys": [_JWK]})
+            if path == "/ssf/stream" and self.command == "GET":
+                return self._out(200, [])
+            if path == "/ssf/stream" and self.command == "POST":
+                body = json.loads(text)
+                return self._out(201, {
+                    "stream_id": "s1", "iss": base, "aud": "my-app",
+                    "delivery": {"method": body["delivery"]["method"], "endpoint_url": f"{base}/ssf/poll/s1"},
+                    "events_requested": body["events_requested"], "events_delivered": body["events_requested"],
+                })
+            if path.startswith("/ssf/subjects:"):
+                body = json.loads(text)
+                calls.append((path.rsplit(":", 1)[1], body["subject"].get("sub")))
+                status = answers.get(body["subject"].get("sub"), 200)
+                if status == 0:
+                    self.close_connection = True
+                    self.connection.shutdown(2)
+                    return None
+                return self._out(status, None if status == 204 else {"error": "x"} if status >= 400 else {})
+            if path.startswith("/ssf/poll/"):
+                return self._out(200, {"sets": {}, "moreAvailable": False})
+            return self._out(404, {"error": "not_found"})
+
+        def do_GET(self):
+            self._handle()
+
+        def do_POST(self):
+            self._handle()
+
+    server = _Server(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    state["base"] = f"http://127.0.0.1:{server.server_address[1]}"
+    return state["base"], calls, server
+
+
+def test_subject_calls_are_counted_in_health_and_add_subjects_turns_them_off():
+    # As Rust's ReceiverHealth: subjects_added / subjects_removed (accepted),
+    # subject_refusals (4xx), subject_failures (no answer or 5xx), and
+    # last_subject_error with no subject identifier in it.
+    base, calls, server = _start_subject_transmitter({"urn:uuid:bob": 403, "urn:uuid:carol": 500, "urn:uuid:dan": 0})
+    try:
+        receiver = SignalsReceiver(transmitter=base, headers=lambda: {"authorization": "Bearer app-token"},
+                                   on_end_sessions=lambda ids, event: None, poll_interval_ms=60_000,
+                                   log=_Quiet(), on_error=lambda line: None)
+        before = receiver.health()
+        assert before["running"] is False and before["polls"] == 0 and before["add_subjects"] is True
+        receiver.start()
+        receiver.poll_once()
+        receiver.track(_session("L-a", "alice", "IDP-A"))
+        receiver.track(_session("L-b", "bob", "IDP-B"))
+        receiver.track(_session("L-c", "carol", "IDP-C"))
+        receiver.track(_session("L-d", "dan", "IDP-D"))
+        receiver.untrack("L-a")
+        health = receiver.health()
+        receiver.stop()
+        assert health["running"] is True and health["stream_id"] == "s1"
+        assert health["started_at"] is not None and health["last_success_at"] is not None
+        assert health["polls"] >= 1 and health["failed_polls"] == 0
+        assert health["subjects_added"] == 1
+        assert health["subjects_removed"] == 1
+        assert health["subject_refusals"] == 1
+        assert health["subject_failures"] == 2
+        assert health["last_subject_error"].startswith("ssf: Add Subject (iss_sub)")
+        assert "urn:uuid:" not in health["last_subject_error"]
+        assert calls[0] == ("add", "urn:uuid:alice") and calls[-1] == ("remove", "urn:uuid:alice")
+
+        calls.clear()
+        off = SignalsReceiver(transmitter=base, headers=lambda: {"authorization": "Bearer app-token"},
+                              on_end_sessions=lambda ids, event: None, poll_interval_ms=60_000,
+                              log=_Quiet(), add_subjects=False)
+        off.start()
+        off.track(_session("L-e", "erin", "IDP-E"))
+        off.untrack("L-e")
+        assert off.health()["add_subjects"] is False
+        off.stop()
+        assert calls == []
+        assert off.health()["subjects_added"] == 0
+        with pytest.raises(OidcError, match="add_subjects"):
+            SignalsReceiver(transmitter=base, on_end_sessions=lambda ids, event: None, add_subjects="yes")
+    finally:
+        server.shutdown()
+
+
+def test_a_failed_poll_is_counted_in_health(stub):
+    receiver = SignalsReceiver(transmitter=stub["url"], headers=lambda: {"authorization": "Bearer wrong"},
+                               on_end_sessions=lambda ids, event: None, poll_interval_ms=60_000, log=_Quiet())
+    with pytest.raises(OidcError):
+        receiver.start()
+    health = receiver.health()
+    assert health["running"] is False
+    assert health["last_error"] and health["last_error_at"] is not None

@@ -47,6 +47,14 @@ class _Closed:
         return []
 
 
+# How to enable the PEP, named by the refusal in build(). iya-pep is the
+# optional ``pep`` extra, as Rust's ``pep`` feature is optional.
+INSTALL_HINT = (
+    'install the optional iya-pep package: pip install "oidc-caep-risc[pep]" '
+    '-r requirements-pep.txt (the exact iya-pep-python commit this library is tested with)'
+)
+
+
 def _iya():
     """The iya_pep package, with the names this library calls even if __init__ has not re-exported them yet."""
     import iya_pep
@@ -133,7 +141,7 @@ def build(config, metadata, dpop=None, key=None):
     except ImportError as err:
         raise OidcError(
             "config",
-            "a pep section needs the iya-pep package (pip install iya-pep from the develop branch)",
+            "pep is configured, and the iya-pep package is not installed: " + INSTALL_HINT,
             cause=err,
         ) from err
     try:

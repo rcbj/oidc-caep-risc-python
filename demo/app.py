@@ -321,11 +321,15 @@ class Demo(BaseHTTPRequestHandler):
             # The tokens go into the library's session token cache under sid; this page keeps
             # only what it shows.
             login = rp.complete(query, txn, session_id=sid)
-            shown = {key: login[key] for key in ("subject", "issuer", "email", "name", "preferred_username") if login.get(key)}
-            if isinstance(login.get("claims"), dict):
-                shown["claims"] = login["claims"]
-            SESSIONS[sid] = {"login": shown, "userinfo": {}, "expires": __import__("time").time() + 8 * 3600}
-            _userinfo(rp, sid, SESSIONS[sid])
+            SESSIONS[sid] = {"login": _shown(login), "userinfo": {}, "expires": __import__("time").time() + 8 * 3600}
+            # With the code flow iya-sts puts no profile claims in the ID token
+            # (OpenID Connect Core 5.4: they are UserInfo's), so the empty
+            # preferred_username, name and email are asked of UserInfo once,
+            # here, and written back to the session cache, as Rust's demo
+            # does. The PEP's subject id is then the same as Rust's. A refused
+            # call costs the name, never the sign-in.
+            fill_from_userinfo(rp, sid, login, _userinfo(rp, sid, SESSIONS[sid]))
+            SESSIONS[sid]["login"] = _shown(login)
             if RECEIVER["obj"] is not None:
                 RECEIVER["obj"].track(tracked_from_login(sid, login))
             cookie = self._cookie("oidc_session", sid, max_age=8 * 3600)
@@ -429,6 +433,44 @@ def _pep(rp):
         except TypeError:
             return None
     return accessor
+
+
+def _shown(login):
+    """What the page keeps of a sign-in: no token."""
+    shown = {key: login[key] for key in ("subject", "issuer", "email", "name", "preferred_username") if login.get(key)}
+    if isinstance(login.get("claims"), dict):
+        shown["claims"] = login["claims"]
+    return shown
+
+
+def fill_from_userinfo(rp, sid, login, info):
+    """Fills a sign-in's empty preferred_username, name and email from UserInfo.
+
+    Only the empty fields are filled; the ID token's claims are left as the
+    token says. A changed sign-in is written back to the relying party's
+    session cache, so decide_session's subject is the same. Answers whether
+    anything changed.
+    """
+    if not isinstance(login, dict) or not isinstance(info, dict) or not info:
+        return False
+
+    def get(key):
+        value = info.get(key)
+        return value if isinstance(value, str) else ""
+
+    changed = False
+    if not login.get("preferred_username"):
+        value = get("preferred_username") or get("username")
+        if value:
+            login["preferred_username"] = value
+            changed = True
+    for key in ("name", "email"):
+        if not login.get(key) and get(key):
+            login[key] = get(key)
+            changed = True
+    if changed and login.get("access_token"):
+        rp.remember_session(sid, login)
+    return changed
 
 
 def _claims(login, userinfo):
