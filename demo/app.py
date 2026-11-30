@@ -16,6 +16,8 @@ import json
 import os
 import secrets
 import sys
+import threading
+import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -32,10 +34,18 @@ HERE = Path(__file__).resolve().parent
 STYLES = (HERE / "public" / "styles.css").read_bytes()
 APP_JS = (HERE / "public" / "app.js").read_bytes()
 SECRET = os.environ["SESSION_SECRET"].encode() if os.environ.get("SESSION_SECRET") else secrets.token_bytes(32)
+# Each browser's page state, keyed by its own oidc_session cookie. Many
+# request threads read and write it at once (ThreadingHTTPServer), so a
+# change that reads and then writes holds SESSIONS_LOCK.
 SESSIONS = {}
+SESSIONS_LOCK = threading.Lock()
 PENDING = {}
 RECEIVER = {"obj": None, "state": ""}
 EVENTS = []
+# The relying party and the receiver are built once. The first request
+# builds them when the provider was not ready at start; RP_LOCK keeps two
+# requests from building two.
+RP_LOCK = threading.Lock()
 
 
 def _mac(value):
@@ -144,24 +154,19 @@ class Demo(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _rp(self):
-        if Demo.rp is not None:
-            return Demo.rp
-        try:
-            Demo.rp = _load_rp()
-            _start_receiver(Demo.rp)
-            return Demo.rp
-        except Exception as err:
-            Demo.rp = None
-            Demo.rp_error = err
-            raise
+        return _build_rp()
 
     def _session(self):
         sid = _cookies(self.headers.get("cookie")).get("oidc_session")
+        if not sid:
+            return None, None
         session = SESSIONS.get(sid)
         if not session:
             return None, None
-        if session["expires"] <= __import__("time").time():
-            SESSIONS.pop(sid, None)
+        if session["expires"] <= time.time():
+            # An expired page session ends everywhere: its tokens leave the
+            # relying party's cache and its subject leaves the stream.
+            _end_many([sid])
             return None, None
         return sid, session
 
@@ -321,15 +326,23 @@ class Demo(BaseHTTPRequestHandler):
             # The tokens go into the library's session token cache under sid; this page keeps
             # only what it shows.
             login = rp.complete(query, txn, session_id=sid)
-            SESSIONS[sid] = {"login": _shown(login), "userinfo": {}, "expires": __import__("time").time() + 8 * 3600}
+            # A browser that signs in again ("Sign in with another account")
+            # replaces its session: the old one ends everywhere, as a
+            # sign-out would end it.
+            replaced = _cookies(self.headers.get("cookie")).get("oidc_session")
+            if replaced and replaced != sid:
+                _end_many([replaced])
+            _sweep_expired()
+            page_session = {"login": _shown(login), "userinfo": {}, "expires": time.time() + 8 * 3600}
+            SESSIONS[sid] = page_session
             # With the code flow iya-sts puts no profile claims in the ID token
             # (OpenID Connect Core 5.4: they are UserInfo's), so the empty
             # preferred_username, name and email are asked of UserInfo once,
             # here, and written back to the session cache, as Rust's demo
             # does. The PEP's subject id is then the same as Rust's. A refused
             # call costs the name, never the sign-in.
-            fill_from_userinfo(rp, sid, login, _userinfo(rp, sid, SESSIONS[sid]))
-            SESSIONS[sid]["login"] = _shown(login)
+            fill_from_userinfo(rp, sid, login, _userinfo(rp, sid, page_session))
+            page_session["login"] = _shown(login)
             if RECEIVER["obj"] is not None:
                 RECEIVER["obj"].track(tracked_from_login(sid, login))
             cookie = self._cookie("oidc_session", sid, max_age=8 * 3600)
@@ -341,11 +354,7 @@ class Demo(BaseHTTPRequestHandler):
     def _logout(self):
         sid, _session = self._session()
         if sid:
-            SESSIONS.pop(sid, None)
-            if Demo.rp is not None:
-                Demo.rp.forget_session(sid)
-            if RECEIVER["obj"] is not None:
-                RECEIVER["obj"].untrack(sid)
+            _end_many([sid])
         self._redirect(303, "/", cookies=[self._cookie("oidc_session", "", max_age=0)])
 
 
@@ -392,6 +401,24 @@ def _load_rp():
     else:
         RECEIVER["state"] = "starting"
     return RelyingParty.create(resolve_config(raw, str(Path(path).resolve().parent)))
+
+
+def _build_rp():
+    """The relying party, built once (and its receiver started) under RP_LOCK."""
+    built = Demo.rp
+    if built is not None:
+        return built
+    with RP_LOCK:
+        if Demo.rp is not None:
+            return Demo.rp
+        try:
+            built = _load_rp()
+            _start_receiver(built)
+        except Exception as err:
+            Demo.rp_error = err
+            raise
+        Demo.rp = built
+        return built
 
 
 def _start_receiver(rp):
@@ -553,12 +580,23 @@ def _remember_event(event):
 
 
 def _end_many(ids):
+    """Ends page sessions everywhere: here, in the relying party's token
+    cache, and on the Shared Signals stream. Safe to call twice."""
     for sid in ids:
-        SESSIONS.pop(sid, None)
+        with SESSIONS_LOCK:
+            SESSIONS.pop(sid, None)
         if Demo.rp is not None:
             Demo.rp.forget_session(sid)
         if RECEIVER["obj"] is not None:
             RECEIVER["obj"].untrack(sid)
+
+
+def _sweep_expired():
+    """Ends the page sessions whose browsers never came back."""
+    now = time.time()
+    with SESSIONS_LOCK:
+        expired = [sid for sid, session in SESSIONS.items() if session["expires"] <= now]
+    _end_many(expired)
 
 
 def main(argv=None):
@@ -578,6 +616,13 @@ def main(argv=None):
         Demo.secure_cookies = redirect.scheme == "https" or redirect.hostname in ("localhost", "127.0.0.1")
     except Exception as err:
         print(f"cannot read configuration: {err}", file=sys.stderr)
+    # Build the relying party and start the receiver before the server
+    # listens. A provider that is not configured yet is retried by the first
+    # request that needs it.
+    try:
+        _build_rp()
+    except Exception as err:
+        print(f"the relying party is not ready yet: {err}", file=sys.stderr)
     server = ThreadingHTTPServer(("0.0.0.0", port), Demo)
     print(f"oidc-caep-risc demo on port {port}")
     try:

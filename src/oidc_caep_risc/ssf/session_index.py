@@ -2,19 +2,30 @@
 # SPDX-License-Identifier: MIT
 """Which local sessions belong to which person and which provider session."""
 
+import threading
 import time
 from collections import OrderedDict
 
 
 class MemorySessionIndex:
-    """One process's memory, bounded: expired sessions go first, then the oldest."""
+    """One process's memory, bounded: expired sessions go first, then the oldest.
+
+    Thread-safe: the receiver's poll thread looks sessions up while request
+    threads add and remove them, and a lookup also drops expired entries, so
+    every method holds one lock. A replacement index must be thread-safe too.
+    """
 
     def __init__(self, max_sessions=100_000):
         self._sessions = OrderedDict()
         self._max = max_sessions
+        self._lock = threading.RLock()
 
     def add(self, session):
         """Stores the session and returns the one it replaced, or None."""
+        with self._lock:
+            return self._add(session)
+
+    def _add(self, session):
         local_id = session["local_id"]
         previous = dict(self._sessions[local_id]) if local_id in self._sessions else None
         if len(self._sessions) >= self._max and local_id not in self._sessions:
@@ -36,10 +47,15 @@ class MemorySessionIndex:
 
     def remove(self, local_id):
         """Forgets the session and returns it, or None when it was not indexed."""
-        return self._sessions.pop(local_id, None)
+        with self._lock:
+            return self._sessions.pop(local_id, None)
 
     def live(self):
         """The sessions still in force, oldest first."""
+        with self._lock:
+            return self._live()
+
+    def _live(self):
         now = time.time()
         out = []
         for key, value in list(self._sessions.items()):
@@ -51,6 +67,10 @@ class MemorySessionIndex:
         return out
 
     def _find(self, match):
+        with self._lock:
+            return self._find_held(match)
+
+    def _find_held(self, match):
         now = time.time()
         out = []
         for key, value in list(self._sessions.items()):

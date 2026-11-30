@@ -78,7 +78,10 @@ class SignalsReceiver:
         self._handlers = {}
         self._on_error = on_error
         self._added = set()
-        self._added_lock = threading.Lock()
+        # Held across a change to the index and the Add or Remove Subject it
+        # causes, so a track and an untrack of the same person are applied in
+        # one order: the subscription always matches the index.
+        self._added_lock = threading.RLock()
         self._pep_stream = None
         if _wants(relying_party):
             self.on(POLICIES_CHANGED_EVENT, self._policy_event)
@@ -125,23 +128,25 @@ class SignalsReceiver:
 
         Add Subject runs on this thread and is never retried. A refusal does not fail sign-in.
         """
-        previous = self._index.add(session)
-        try:
-            if previous is not None:
-                self._subject_gone(previous)
-            self._subject_added(session)
-        except Exception as err:
-            self._note(f"ssf: Add Subject failed: {err}")
+        with self._added_lock:
+            previous = self._index.add(session)
+            try:
+                if previous is not None:
+                    self._subject_gone(previous)
+                self._subject_added(session)
+            except Exception as err:
+                self._note(f"ssf: Add Subject failed: {err}")
 
     def untrack(self, local_id):
         """Forgets a local session, after a sign-out. Remove Subject does not fail sign-out."""
-        gone = self._index.remove(local_id)
-        if gone is None:
-            return
-        try:
-            self._subject_gone(gone)
-        except Exception as err:
-            self._note(f"ssf: Remove Subject failed: {err}")
+        with self._added_lock:
+            gone = self._index.remove(local_id)
+            if gone is None:
+                return
+            try:
+                self._subject_gone(gone)
+            except Exception as err:
+                self._note(f"ssf: Remove Subject failed: {err}")
 
     def on(self, event_type, handler):
         """Adds a handler for one event type, or '*' for every event."""
@@ -402,12 +407,13 @@ class SignalsReceiver:
                 if event["ended"]:
                     self._count(add_sessions_ended=len(sessions))
                     for local_id in sessions:
-                        gone = self._index.remove(local_id)
-                        if gone is not None:
-                            try:
-                                self._subject_gone(gone)
-                            except Exception as err:
-                                self._note(f"ssf: Remove Subject failed: {err}")
+                        with self._added_lock:
+                            gone = self._index.remove(local_id)
+                            if gone is not None:
+                                try:
+                                    self._subject_gone(gone)
+                                except Exception as err:
+                                    self._note(f"ssf: Remove Subject failed: {err}")
                         if self._rp is not None:
                             self._rp.forget_session(local_id)
             for handler in list(self._handlers.get(event_type, [])) + list(self._handlers.get("*", [])):
