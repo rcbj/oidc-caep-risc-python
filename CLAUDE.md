@@ -4,7 +4,7 @@ A confidential OpenID Connect relying party for a traditional Python application
 
 `signals` defaults to on. `signals: false` turns CAEP and RISC off: the receiver does not start, transmitter metadata is not required, and the authorization request does not include `ssf.read` or `ssf.manage`. `DEFAULT_SCOPES` still names those two scopes. They are removed after that default is applied. The shipped demo omits `signals`, so they stay on.
 
-The license is the MIT License in `LICENSE`. A pull request merged into `main` publishes the package to PyPI after the test workflow succeeds on that commit. A direct push does not. There is no API token: PyPI Trusted Publishing trades the workflow's GitHub OIDC token for a short-lived upload token, from the `pypi` environment, and PyPI holds the publisher for this repository and `publish.yml`. A release happens when the library's files changed since the last release's tag: `publish.yml` takes one patch above the highest published version, publishes it, and creates the matching tag and GitHub Release. A change to tests, the demo, or the docs releases nothing. To choose a version or start a new minor, raise `VERSION`; the version is stamped in CI and is not committed, so the manifests can trail what is published. `develop` and `main` are the same commit.
+The license is the MIT License in `LICENSE`. A pull request merged into `main` publishes the package to PyPI after the test workflow succeeds on that commit. A direct push does not. There is no API token: PyPI Trusted Publishing trades the workflow's GitHub OIDC token for a short-lived upload token, from the `pypi` environment, and PyPI holds the publisher for this repository and `publish.yml`. A release happens when the library's files changed since the last release's tag: `publish.yml` takes one patch above the highest published version, publishes it, and creates the matching tag and GitHub Release. A change to tests, the demo, or the docs releases nothing. To choose a version or start a new minor, raise `VERSION`; the version is stamped in CI and is not committed, so the manifests can trail what is published. The embedded PEP (below) stays on `develop` until `iya-pep` is on PyPI. A merge to `main` publishes this package.
 
 Python 3.11 or later. The dependency is `cryptography`.
 
@@ -12,10 +12,11 @@ Python 3.11 or later. The dependency is `cryptography`.
 
 | Path | What it is |
 |---|---|
-| `src/oidc_caep_risc` | The library. Source is `relying_party.py`, `client_auth.py`, `id_token.py`, `pkce.py`, `discovery.py`, `config.py`, `dpop.py`, `session_cache.py`, `ssf/`. |
+| `src/oidc_caep_risc` | The library. Source is `relying_party.py`, `pep.py`, `client_auth.py`, `id_token.py`, `pkce.py`, `discovery.py`, `config.py`, `dpop.py`, `session_cache.py`, `ssf/`. |
+| `docs/remote-pep.md` | The embedded PEP. |
 | `tests` | pytest. A stub provider and a stub transmitter. `test_client_profile.py` covers issue #16 point by point against the stub provider (which verifies DPoP proofs with `check_proof`). `test_trust_chain.py`: the install script writes the whole chain to `tlsCa`'s path, and the library trusts an HTTPS provider through that file. |
 | `demo` | `demo/app.py` and `demo/public/`. Config is `demo/oidc.json`. |
-| `scripts` | `configure_iya_sts.py` registers the confidential client and writes the listener CA trust chain to the file `tlsCa` names. `trust_chain.py` holds `save_trust_chain()` and refreshes that file. Scripts never print a secret: a generated password goes to `demo/generated/<user>.password` and the client secret to `secretFile`'s file, each created 0600; no trace line carries a URL or value derived from a password; secrets reach `docker run` as `-e NAME`; every `ssl.SSLContext` sets `minimum_version = TLSv1_2`. |
+| `scripts` | `configure_iya_sts.py` registers the confidential client and writes the listener CA trust chain to the file `tlsCa` names. `--pep` sets up the embedded PEP (a bare `--pep` is `local`). `trust_chain.py` holds `save_trust_chain()` and refreshes that file. `live_iya_sts.py --pep`, `live_ui.py`, `ui_browser.py`, and `live_authzen.py` are the live PEP runs; they are not the unit suite. Scripts never print a secret: a generated password goes to `demo/generated/<user>.password` and the client secret to `secretFile`'s file, each created 0600; no trace line carries a URL or value derived from a password; secrets reach `docker run` as `-e NAME`; every `ssl.SSLContext` sets `minimum_version = TLSv1_2`. |
 | `Dockerfile`, `docker-compose.yml` | The demo image. Compose uses host networking. |
 
 ## Usage
@@ -44,13 +45,17 @@ The same settings and defaults are in all seven `oidc-caep-risc` libraries; READ
 - `session_cache.py`: `SessionTokenStore` (get/set/delete) and the default `MemorySessionTokenStore`. `complete(session_id=)`, `remember_session`, `access_token_for` (30 s floor, refresh on demand, entry removed on failure), `forget_session`.
 - The demo keeps its tokens only in that cache and gives the receiver the relying party. `scripts/configure_iya_sts.py` registers `oauthIdTokenSignedResponseAlg: RS256`.
 
+## Embedded PEP
+
+`pep.py` wires the `iya_pep` package. It does not vendor the engine, and `iya-pep` is not in `install_requires`. A `pep` section is off unless present; a non-object is `pep must be an object`; `local` is the default mode. `decide().http_status()` is 200 only for a Permit and 403 otherwise. With no section, `RelyingParty.decide` raises `OidcError` (`no pep section is configured`). The PEP key's JWK thumbprint must differ from the `private_key_jwt` key and from the DPoP key. The receiver adds `pep-policies-changed` when the PEP wants events, adds and removes subjects, adds the application subject `{"format":"opaque","id":<application>}`, and reports the stream as `requested`, `excluded`, or `down`. The Docker test stage installs `iya-pep` from branch `develop` before pytest and still runs the suite if that repository does not answer. Do not merge this to `main` or publish until `iya-pep` is on PyPI. Full guide: `docs/remote-pep.md`.
+
 ## Tests
 
 ```bash
 docker build --target test .
 ```
 
-The `test` stage runs `pip install --no-cache-dir ".[dev]" && pytest` in `python:3.11-slim`. GitHub Actions uses that command on every push. Do not run pytest on the host. The demo image does not run the suite.
+The `test` stage installs `".[dev]"`, then `iya-pep` from `git+https://github.com/rcbj/iya-pep-python.git@develop` (the pin is `develop`; a repository that does not answer is not a failure), then pytest, in `python:3.11-slim`. GitHub Actions uses that image on every push. Do not run pytest on the host. The demo image does not run the suite.
 
 `python3 scripts/live_iya_sts.py` starts iya-sts from the latest main branch in memory mode, runs the install script in a scratch copy of this checkout (it writes the `tlsCa` chain), then builds the demo image (which carries the chain), starts it with `TLS_CA_REFRESH=0` and no CA mount, signs in, and checks two Shared Signals events on `GET /live-status`. The nightly workflow runs both halves. It does not bind port 3000 or 8081.
 
@@ -74,7 +79,7 @@ The container entrypoint also refreshes the file from the provider at start, bec
 docker compose up --build
 ```
 
-`GET /healthz` returns `ok`. `GET /` is the page. `GET /login` redirects to the provider. `GET /callback` completes the sign-in. `POST /logout` ends the local session. `GET /live-status` reports the sign-in and the Shared Signals events this process has accepted.
+`GET /healthz` returns `ok`. `GET /` is the page. `GET /login` redirects to the provider. `GET /callback` completes the sign-in. `POST /logout` ends the local session. `GET /attribute-protected` and `/orders/<id>` are the PEP's pages. `GET /live-status` reports the sign-in (`username`, `sub`, `acr`), `pep` when a PEP is configured, and the Shared Signals events this process has accepted.
 
 A loopback redirect follows `PORT` in the running server and in `scripts/configure_iya_sts.py`. Any other host is left as written. An explicit `--public-url` or a non-empty `PUBLIC_URL` replaces the origin and keeps the path. The running container's `PORT` wins over the shell's when the script registers the application. `pollIntervalMs` is a millisecond pause, not a port.
 

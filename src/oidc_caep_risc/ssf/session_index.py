@@ -14,7 +14,9 @@ class MemorySessionIndex:
         self._max = max_sessions
 
     def add(self, session):
+        """Stores the session and returns the one it replaced, or None."""
         local_id = session["local_id"]
+        previous = dict(self._sessions[local_id]) if local_id in self._sessions else None
         if len(self._sessions) >= self._max and local_id not in self._sessions:
             now = time.time()
             for key, value in list(self._sessions.items()):
@@ -30,9 +32,23 @@ class MemorySessionIndex:
         if stored.get("email"):
             stored["email"] = stored["email"].lower()
         self._sessions[local_id] = stored
+        return previous
 
     def remove(self, local_id):
-        self._sessions.pop(local_id, None)
+        """Forgets the session and returns it, or None when it was not indexed."""
+        return self._sessions.pop(local_id, None)
+
+    def live(self):
+        """The sessions still in force, oldest first."""
+        now = time.time()
+        out = []
+        for key, value in list(self._sessions.items()):
+            expires = value.get("expires_at")
+            if expires is not None and _stamp(expires) <= now:
+                del self._sessions[key]
+                continue
+            out.append(dict(value))
+        return out
 
     def _find(self, match):
         now = time.time()

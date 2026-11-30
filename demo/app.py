@@ -3,8 +3,9 @@
 """Demo: a server-rendered confidential OpenID Connect client.
 
 GET /healthz, GET /, GET /login, GET /callback, POST /logout.
-GET /live-status is JSON: whether this process is signed in, and the Shared
-Signals events it has accepted.
+GET /attribute-protected and /orders/<id> are decided by the embedded PEP.
+GET /live-status is JSON: whether this process is signed in, the username from
+UserInfo, sub, acr, and the Shared Signals events it has accepted.
 """
 
 import argparse
@@ -25,6 +26,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from configure_iya_sts import redirects_for  # noqa: E402
 from oidc_caep_risc import OidcError, RelyingParty, SignalsReceiver, resolve_config, tracked_from_login  # noqa: E402
+from oidc_caep_risc.pep import access_of, http_status_of, is_permit, status_dict  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 STYLES = (HERE / "public" / "styles.css").read_bytes()
@@ -73,12 +75,23 @@ def _esc(value):
             .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"))
 
 
-def _page(title, body):
+def _page(title, body, account=None):
+    menu = ""
+    if account:
+        menu = (
+            f'<details class="acct-menu"><summary>{_esc(account)}</summary>'
+            '<div role="menu"><a role="menuitem" href="/login?prompt=login">Sign in with another account</a>'
+            '<form method="post" action="/logout"><button type="submit">Sign out</button></form></div></details>'
+        )
+    nav = (
+        '<nav class="site-nav"><a href="/attribute-protected">Attribute-protected</a> '
+        '<a href="/orders/42">Order 42</a></nav>'
+    )
     return f"""<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{_esc(title)}</title><link rel="stylesheet" href="/styles.css"></head>
-<body><header><a href="/">oidc-caep-risc demo</a></header><main>
+<body><header class="topbar"><a href="/">oidc-caep-risc demo</a>{nav}{menu}</header><main>
 {body}
 </main><footer>A traditional web application signing in with OpenID Connect through oidc-caep-risc.</footer></body>
 </html>
@@ -158,6 +171,15 @@ class Demo(BaseHTTPRequestHandler):
     def do_POST(self):
         self._route("POST")
 
+    def do_PUT(self):
+        self._route("PUT")
+
+    def do_PATCH(self):
+        self._route("PATCH")
+
+    def do_DELETE(self):
+        self._route("DELETE")
+
     def _route(self, method):
         try:
             path = urlsplit(self.path).path
@@ -177,6 +199,13 @@ class Demo(BaseHTTPRequestHandler):
                 return self._callback()
             if path == "/logout" and method == "POST":
                 return self._logout()
+            if path == "/attribute-protected":
+                return self._decide_page("read", "attribute-protected", "attr1", False, None)
+            if path.startswith("/orders/"):
+                order_id = path[len("/orders/"):]
+                if order_id and "/" not in order_id:
+                    action = "read" if method == "GET" else "write"
+                    return self._decide_page(action, "order", order_id, True, order_id)
             self._send(404, _page("Not found", "<h1>Not found</h1>"))
         except Exception as err:
             traceback.print_exc()
@@ -205,20 +234,23 @@ class Demo(BaseHTTPRequestHandler):
                 body = f"<h1>Signed out</h1><p class=\"problem\">{_esc(err)}</p><p><a href=\"/\">Sign in again</a></p>"
                 return self._send(200, _page("Signed out", body), cookies=[self._cookie("oidc_session", "", max_age=0)])
             login = session["login"]
-            who = login.get("preferred_username") or login.get("email") or login.get("subject")
+            info = _userinfo(rp, sid, session)
+            who = _username(login, info)
+            acr = _acr(login, info)
             rows = "".join(
                 f"<tr><th>{_esc(name)}</th><td>{_esc(value)}</td></tr>"
                 for name, value in (
                     ("Subject", login.get("subject")),
                     ("Issuer", login.get("issuer")),
-                    ("Email", login.get("email")),
-                    ("Name", login.get("name")),
-                    ("Username", login.get("preferred_username")),
+                    ("Email", login.get("email") or info.get("email")),
+                    ("Name", login.get("name") or info.get("name")),
+                    ("Username", who),
+                    ("acr", acr),
                     ("Access token", f"{token.get('token_type')}-bound" if str(token.get("token_type")).lower() == "dpop" else token.get("token_type")),
                 ) if value
             )
-            body = f"<h1>Signed in as {_esc(who)}</h1><table class=\"facts\">{rows}</table><p><small>The access token and the refresh token stay in this process, in the relying party's session token cache. This page does not show them.</small></p><p><small>Shared Signals: {_esc(RECEIVER['state'])}</small></p><form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>"
-            return self._send(200, _page("Signed in", body))
+            body = f"<h1>Signed in as {_esc(who)}</h1><table class=\"facts\">{rows}</table><p><small>The access token and the refresh token stay in this process, in the relying party's session token cache. This page does not show them.</small></p><p><small>Shared Signals: {_esc(RECEIVER['state'])}</small></p>"
+            return self._send(200, _page("Signed in", body, account=who))
         issuer = ""
         if rp:
             issuer = f" of {_esc(rp.metadata.get('issuer'))}"
@@ -232,24 +264,43 @@ class Demo(BaseHTTPRequestHandler):
         except Exception as err:
             if not RECEIVER["state"]:
                 RECEIVER["state"] = f"not running: {err}"
-        _sid, session = self._session()
+        sid, session = self._session()
         login = session["login"] if session else None
+        info = {}
+        if session and Demo.rp is not None:
+            info = _userinfo(Demo.rp, sid, session)
         subject = None
+        username = None
+        sub = None
+        acr = None
         if login:
             subject = login.get("preferred_username") or login.get("email") or login.get("subject")
-        cached = Demo.rp.session(_sid) if (session and Demo.rp is not None) else None
+            username = _username(login, info)
+            sub = login.get("subject")
+            acr = _acr(login, info) or None
+        cached = Demo.rp.session(sid) if (session and Demo.rp is not None) else None
         body = {
             "signedIn": bool(session),
             "subject": subject,
+            "username": username,
+            "sub": sub,
+            "acr": acr,
             "tokenType": cached.get("token_type") if cached else None,
             "receiver": RECEIVER["state"],
             "events": list(EVENTS),
         }
+        pep = _pep(Demo.rp)
+        if pep is not None:
+            reported = status_dict(pep)
+            if reported is not None:
+                body["pep"] = reported
         return self._send(200, json.dumps(body), "application/json")
 
     def _login(self):
         rp = self._rp()
-        request = rp.authorize()
+        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        prompt = (query.get("prompt") or [None])[0]
+        request = rp.authorize(prompt=prompt) if prompt else rp.authorize()
         txn = {
             key: request[key]
             for key in ("state", "nonce", "code_verifier", "redirect_uri", "acr_values", "max_age", "expected_sub")
@@ -271,7 +322,10 @@ class Demo(BaseHTTPRequestHandler):
             # only what it shows.
             login = rp.complete(query, txn, session_id=sid)
             shown = {key: login[key] for key in ("subject", "issuer", "email", "name", "preferred_username") if login.get(key)}
-            SESSIONS[sid] = {"login": shown, "expires": __import__("time").time() + 8 * 3600}
+            if isinstance(login.get("claims"), dict):
+                shown["claims"] = login["claims"]
+            SESSIONS[sid] = {"login": shown, "userinfo": {}, "expires": __import__("time").time() + 8 * 3600}
+            _userinfo(rp, sid, SESSIONS[sid])
             if RECEIVER["obj"] is not None:
                 RECEIVER["obj"].track(tracked_from_login(sid, login))
             cookie = self._cookie("oidc_session", sid, max_age=8 * 3600)
@@ -365,6 +419,93 @@ def _start_receiver(rp):
         print(f"ssf: the receiver did not start: {err}", file=sys.stderr)
 
 
+def _pep(rp):
+    if rp is None:
+        return None
+    accessor = getattr(rp, "pep", None)
+    if callable(accessor):
+        try:
+            return accessor()
+        except TypeError:
+            return None
+    return accessor
+
+
+def _claims(login, userinfo):
+    claims = dict(login.get("claims") or {}) if isinstance(login, dict) else {}
+    if isinstance(userinfo, dict):
+        claims.update(userinfo)
+    return claims
+
+
+def _username(login, userinfo):
+    """The name to show: UserInfo username, else preferred_username, else sub."""
+    claims = _claims(login, userinfo)
+    for key in ("username", "preferred_username"):
+        value = claims.get(key)
+        if isinstance(value, str) and value:
+            return value
+    preferred = login.get("preferred_username") if isinstance(login, dict) else None
+    if isinstance(preferred, str) and preferred:
+        return preferred
+    subject = login.get("subject") if isinstance(login, dict) else None
+    return subject if isinstance(subject, str) else ""
+
+
+def _acr(login, userinfo):
+    value = _claims(login, userinfo).get("acr")
+    if isinstance(value, list):
+        return " ".join(str(item) for item in value if str(item).strip())
+    if isinstance(value, str):
+        return value
+    return ""
+
+
+def _userinfo(rp, sid, session):
+    """UserInfo laid over the session. A failure keeps the last result."""
+    cached = session.get("userinfo") if isinstance(session.get("userinfo"), dict) else {}
+    try:
+        token = rp.access_token_for(sid)
+        info = rp.userinfo(token["access_token"], session["login"].get("subject"), token.get("token_type"))
+    except Exception:
+        return cached
+    if isinstance(info, dict):
+        session["userinfo"] = info
+        return info
+    return cached
+
+
+def _decide_page(self, action, resource_type, resource_id, order, order_id):
+    """401 when signed out. 403 when no PEP can be asked. Otherwise the decision's http_status()."""
+    sid, session = self._session()
+    if not session:
+        return self._send(401, _page("Sign in first", "<h1>Sign in first</h1><p><a href=\"/login\">Sign in</a></p>"))
+    try:
+        rp = self._rp()
+    except Exception:
+        rp = None
+    pep = _pep(rp)
+    if rp is None or pep is None:
+        return self._send(403, _page("Not allowed", "<h1>Not allowed</h1><p>No decision could be asked for.</p>"))
+    try:
+        access = access_of(action, resource_type, resource_id)
+    except Exception:
+        return self._send(403, _page("Not allowed", "<h1>Not allowed</h1><p>No decision could be asked for.</p>"))
+    info = _userinfo(rp, sid, session)
+    decision = rp.decide(session["login"], access, info)
+    status = http_status_of(decision)
+    if is_permit(decision):
+        if order:
+            body = f"<h1>Order {_esc(order_id)}</h1><p>The PEP permitted <code>{_esc(action)}</code>.</p>"
+            return self._send(status, _page(f"Order {order_id}", body))
+        body = "<h1>Allowed</h1><p>The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>"
+        return self._send(status, _page("Allowed", body))
+    return self._send(status, _page("Not allowed", "<h1>Not allowed</h1>"))
+
+
+Demo._decide_page = _decide_page
+
+
 def _remember_event(event):
     EVENTS.append({"type": event.get("type"), "jti": event.get("jti")})
 
@@ -404,6 +545,9 @@ def main(argv=None):
     finally:
         if RECEIVER["obj"] is not None:
             RECEIVER["obj"].stop()
+        pep = _pep(Demo.rp)
+        if pep is not None and hasattr(pep, "stop"):
+            pep.stop()
         server.server_close()
 
 

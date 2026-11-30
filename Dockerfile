@@ -9,13 +9,30 @@ COPY src src
 COPY tests tests
 COPY scripts scripts
 COPY demo/oidc.json demo/oidc.json
-RUN pip install --no-cache-dir ".[dev]" && pytest
+COPY demo demo
+# Pin: iya-pep @ develop (https://github.com/rcbj/iya-pep-python). Not on PyPI yet.
+# git is how pip clones that pin. A repository that does not answer is not a
+# test failure: the engine tests skip, and the rest of the suite runs.
+# The pin stays develop.
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && pip install --no-cache-dir ".[dev]" \
+ && (pip install --no-cache-dir "iya-pep @ git+https://github.com/rcbj/iya-pep-python.git@develop" \
+     || echo "iya-pep develop is not published yet; PEP engine tests will skip. Pin: develop") \
+ && pytest
 
 FROM python:3.11-slim
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE VERSION ./
 COPY src src
-RUN pip install --no-cache-dir .
+# The same develop pin as the test stage. The demo imports iya_pep only when
+# a pep section is configured. git clones that pin; openssl is what --pep
+# uses to make the PEP key.
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates openssl \
+ && rm -rf /var/lib/apt/lists/* \
+ && pip install --no-cache-dir . \
+ && (pip install --no-cache-dir "iya-pep @ git+https://github.com/rcbj/iya-pep-python.git@develop" \
+     || echo "iya-pep develop is not published yet; a pep section fails until it is. Pin: develop")
 COPY scripts scripts
 # The demo, and with it tlsCa's file: demo/generated/idp-ca.pem, the iya-sts
 # listener CA trust chain scripts/configure_iya_sts.py saved. The image trusts
