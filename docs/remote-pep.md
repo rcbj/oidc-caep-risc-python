@@ -84,10 +84,10 @@ If the application restricts its streams with `ssfAllowedEvents`, add `urn:iya:s
 ## The dependency
 
 ```bash
-pip install "iya-pep @ git+https://github.com/rcbj/iya-pep-python.git@develop"
+pip install "oidc-caep-risc[pep]" -r requirements-pep.txt
 ```
 
-The pin is the `develop` branch. `iya-pep` is not on PyPI yet, so it is not in this package's `install_requires`. The Docker `test` and demo stages install that URL, and a failed install fails the build. A `pep` section with the package missing fails at startup with a message that names `iya-pep`. This library stays on `develop` until `iya-pep` is published: a merge to `main` publishes `oidc-caep-risc`.
+The package is optional, the `pep` extra, as Rust's `pep` feature is. `requirements-pep.txt` pins `iya-pep` to one iya-pep-python commit (`git+https://github.com/rcbj/iya-pep-python.git@<sha>`), never a branch. The extra names the package without the URL because PyPI refuses a package whose metadata names one, and `iya-pep` is not on PyPI. The Docker `test` and demo stages install the extra from that pin, and a failed install fails the build. Without the package the library works, and a `pep` section is refused at load: `pep is configured, and the iya-pep package is not installed: install the optional iya-pep package: pip install "oidc-caep-risc[pep]" -r requirements-pep.txt ...`.
 
 JSON members are camelCase and are the same names `PepConfig.from_json` reads.
 
@@ -147,7 +147,9 @@ A Permit can carry obligations the application must carry out before it grants t
 
 `local`, and `central` with `permitCacheMs` greater than 0, want `urn:iya:sts:secevent:event-type:pep-policies-changed`. Give `SignalsReceiver` the relying party (`relying_party=`). It adds that type to `events_requested`, and on a stream that already exists it PATCHes the missing types. A refused PATCH is logged and the receiver still starts. The handler calls `pep.on_policy_event` with the event payload. The event is a hint: the PEP pulls with its own credential.
 
-The same receiver adds and removes subjects. A person is `iss_sub` (the transmitter's issuer and the session's person, the OIDC `sub`) when both are known, otherwise `email` lowercased. Add Subject sends `verified: true`. A refusal is logged and does not fail sign-in. Remove Subject runs when the transmitter had accepted that subject and no other live session still has it. `ssf.addSubjects: false` turns both off, and also turns off the application subject. Anything else is refused: `ssf.addSubjects must be true or false`.
+The same receiver adds and removes subjects. A person is `iss_sub` (the transmitter's issuer and the session's person, the OIDC `sub`) when both are known, otherwise `email` lowercased. Add Subject sends `verified: true`. A refusal is logged and does not fail sign-in. Remove Subject runs when the transmitter had accepted that subject and no other live session still has it. `ssf.addSubjects: false` turns both off, and also turns off the application subject. Anything else is refused: `ssf.addSubjects must be true or false`. `SignalsReceiver(add_subjects=False)` turns them off too, without the relying party's configuration (Rust's `ReceiverOptions.add_subjects`).
+
+`receiver.health()` is a dict for a health page, as Rust's `ReceiverHealth`, with no token, event or subject in it: `running`, `stream_id`, `started_at`, `last_poll_at`, `last_success_at`, `last_error` and `last_error_at`, `consecutive_failures`, `polls`, `failed_polls`, `sets_accepted`, `sets_refused`, `sessions_ended`, `poll_interval_ms`, `add_subjects`, and the subject calls: `subjects_added` and `subjects_removed` (accepted with 200, 201 or 204), `subject_refusals` (answered 4xx; a 403 is expected in a race, when the person's session at the transmitter ended first), `subject_failures` (no answer, or 5xx), and `last_subject_error` (no subject identifier in it). Times are seconds since the Unix epoch.
 
 When the PEP wants events, the receiver also adds the application itself, `{ "format": "opaque", "id": "<application>" }`, and never removes it.
 
@@ -165,6 +167,8 @@ The PEP's service account (`pep-oidc-demo` in the demo, or `--pep-name`) has no 
 
 iya-pep signs an assertion with that key and uses the resulting DPoP-bound tokens for registration, heartbeat, the catalogue, the policy pull, the PIP, audit, and (in `central`) evaluation. The library compares thumbprints and refuses a key it shares with the application.
 
+**Rotation:** see *Operate it* (a new key, `issue-pep-credential` with `revokePrevious: true`, then the file replaced and `reload_key()`; the PEP reads it again).
+
 ### Install-time only
 
 `scripts/configure_iya_sts.py` uses `ADMIN_API_CLIENT_SECRET` (or `STS_ADMIN_API_CLIENT_SECRET`) for an `admin:read admin:write` token. Defining the realm attribute `attr1` uses a second token, `admin:read admin:security`, and only on a `--pep` run. The demo never sees either secret.
@@ -181,13 +185,13 @@ The PEP's credential is the same in both: the certified key and membership of `r
 
 `pep.status()` is safe on a health page: registration, whether a policy is held, counters, and the stream state. It does not carry the assertion key. The demo's `GET /live-status` includes it under `pep`, plus `username` (from UserInfo), `sub`, and `acr`.
 
-Rotate the key by replacing the file and certifying the new one. `--pep` keeps an existing key and only binds it again. Delete `demo/generated/pep-key.pem` and run `--pep` again to replace it.
+**Rotating the key.** Generate a new key, certify it with `issue-pep-credential` (add `revokePrevious: true` to retire the old one), replace the file, and call `rp.pep().reload_key()` (or wait up to 30 s: the PEP checks the file every 30 s). The tokens bound to the old key are dropped. `reload_key()` answers whether the key material changed. `--pep` keeps an existing key and only binds it again; delete `demo/generated/pep-key.pem` and run `--pep` again to replace it.
 
 ## Troubleshooting
 
 | What you see | Likely cause |
 |---|---|
-| `a pep section needs the iya-pep package` | The package is not installed. Pin: `develop`. |
+| `pep is configured, and the iya-pep package is not installed` | Install the `pep` extra: `pip install "oidc-caep-risc[pep]" -r requirements-pep.txt`. |
 | `pep must be an object` | `pep` is present and is not a JSON object. |
 | `pep.assertionKey is the private_key_jwt key` or `the DPoP key` | The PEP's key is one of the application's. Give it a key of its own. |
 | Every decision 403, not registered | The PEP is not bound to this application, or its account is not in `remote-peps`. |

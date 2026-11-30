@@ -34,11 +34,18 @@ class SignalsReceiver:
 
     def __init__(self, transmitter, on_end_sessions, tls=None, headers=None, events_requested=None,
                  end_on=None, session_index=None, description=None, poll_interval_ms=5000, max_events=50, log=None,
-                 relying_party=None, scope="ssf.manage", on_error=None):
+                 relying_party=None, scope="ssf.manage", on_error=None, add_subjects=True):
         """relying_party: the RelyingParty whose client-credentials token (scope) authorizes every
         call to the transmitter. A DPoP-bound token goes with a DPoP proof on each call, and the
         sessions an event ends are also removed from that client's session token cache. Without
-        it, headers() supplies the authorization."""
+        it, headers() supplies the authorization.
+
+        add_subjects (default True): tell the transmitter which people this application follows
+        (SSF 1.0 sections 8.1.3.2 and 8.1.3.3): Add Subject when track() follows a person's
+        sign-in, Remove Subject when the last one tracked for that person ends; and, when the
+        relying party's PEP wants events, the application ({format: opaque, id}) at start, never
+        removed. A relying party whose configuration says ssf.addSubjects: false turns it off
+        too. As Rust's ReceiverOptions.add_subjects."""
         if not callable(on_end_sessions):
             raise OidcError("config", "onEndSessions is required")
         if not re.match(r"https?://", transmitter or ""):
@@ -50,7 +57,9 @@ class SignalsReceiver:
         self._rp = relying_party
         self._scope = scope
         self._events_requested = list(events_requested or DEFAULT_EVENTS_REQUESTED)
-        self._add_subjects = _subjects_on(relying_party)
+        if not isinstance(add_subjects, bool):
+            raise OidcError("config", "add_subjects must be true or false")
+        self._add_subjects = add_subjects and _subjects_on(relying_party)
         if _wants(relying_party) and POLICIES_CHANGED_EVENT not in self._events_requested:
             self._events_requested.append(POLICIES_CHANGED_EVENT)
         self._end_on = list(end_on or DEFAULT_ENDING_EVENTS)
@@ -77,11 +86,39 @@ class SignalsReceiver:
         self._inflight = None
         self._stop = threading.Event()
         self._thread = None
+        self._health_lock = threading.Lock()
+        self._health = _new_health(poll_interval_ms)
 
     @property
     def stream(self):
         """The stream the receiver is polling, once started."""
         return self._stream
+
+    def health(self):
+        """What the receiver can say about its poll stream, for a health endpoint. Times are
+        seconds since the Unix epoch. No token, no event and no subject is ever kept here.
+
+        running, stream_id, started_at, last_poll_at, last_success_at, last_error,
+        last_error_at, consecutive_failures, polls, failed_polls, sets_accepted, sets_refused,
+        sessions_ended, poll_interval_ms, and the subject calls: subjects_added and
+        subjects_removed (accepted with 200, 201 or 204), subject_refusals (answered 4xx; a 403
+        is expected in a race, when the person's session at the transmitter ended first),
+        subject_failures (no answer, or 5xx), and last_subject_error. As Rust's ReceiverHealth.
+        """
+        with self._health_lock:
+            out = dict(self._health)
+        out["running"] = self._running
+        out["stream_id"] = (self._stream or {}).get("stream_id") or ""
+        out["add_subjects"] = self._add_subjects
+        return out
+
+    def _count(self, **changes):
+        with self._health_lock:
+            for key, value in changes.items():
+                if key.startswith("add_"):
+                    self._health[key[4:]] += value
+                else:
+                    self._health[key] = value
 
     def track(self, session):
         """Remembers a local session after a sign-in.
@@ -189,12 +226,17 @@ class SignalsReceiver:
         """Finds the transmitter and the stream, then polls until stop."""
         if self._running:
             return
-        self._config = self._discover()
-        self._jwks(force=True)
-        self._stream = self._ensure_stream()
-        delivery = self._stream.get("delivery") or {}
-        if not delivery.get("endpoint_url"):
-            raise OidcError("ssf", "the stream has no poll endpoint_url")
+        try:
+            self._config = self._discover()
+            self._jwks(force=True)
+            self._stream = self._ensure_stream()
+            delivery = self._stream.get("delivery") or {}
+            if not delivery.get("endpoint_url"):
+                raise OidcError("ssf", "the stream has no poll endpoint_url")
+        except Exception as err:
+            self._count(last_error=str(err), last_error_at=time.time())
+            raise
+        self._count(started_at=time.time())
         self._running = True
         self._stop.clear()
         self._remember_pep_stream(self._stream)
@@ -268,6 +310,17 @@ class SignalsReceiver:
         return holder.get("result")
 
     def _poll_now(self):
+        """One poll, counted in health()."""
+        self._count(add_polls=1, last_poll_at=time.time())
+        try:
+            more = self._poll_counted()
+        except Exception as err:
+            self._count(add_failed_polls=1, add_consecutive_failures=1, last_error=str(err), last_error_at=time.time())
+            raise
+        self._count(last_success_at=time.time(), consecutive_failures=0)
+        return more
+
+    def _poll_counted(self):
         url = self._stream["delivery"]["endpoint_url"]
         ack = self._ack
         self._ack = []
@@ -291,7 +344,9 @@ class SignalsReceiver:
             try:
                 self._handle(jti, token)
                 self._ack.append(jti)
+                self._count(add_sets_accepted=1)
             except Exception as err:
+                self._count(add_sets_refused=1)
                 description = str(err)
                 self._log.warn(f"ssf: SET {jti} refused: {description}")
                 err_code = "invalid_key" if isinstance(err, OidcError) and err.code == "signature" else "invalid_request"
@@ -345,6 +400,7 @@ class SignalsReceiver:
                     self._log.error(f"ssf: onEndSessions threw for {event_type} (SET {jti} is still acknowledged): {err}")
                     event["ended"] = False
                 if event["ended"]:
+                    self._count(add_sessions_ended=len(sessions))
                     for local_id in sessions:
                         gone = self._index.remove(local_id)
                         if gone is not None:
@@ -480,7 +536,7 @@ class SignalsReceiver:
             "stream_id": where[1],
             "subject": subject,
             "verified": True,
-        }, f"Add Subject ({subject.get('format')}) for a signed-in person on stream {where[1]}"):
+        }, f"Add Subject ({subject.get('format')}) for a signed-in person on stream {where[1]}", add=True):
             self._added.add(key)
 
     def _subject_gone(self, session):
@@ -507,7 +563,7 @@ class SignalsReceiver:
         self._subject_call(where[0], {
             "stream_id": where[1],
             "subject": subject,
-        }, f"Remove Subject ({subject.get('format')}) for a signed-out person on stream {where[1]}")
+        }, f"Remove Subject ({subject.get('format')}) for a signed-out person on stream {where[1]}", add=False)
 
     def _subject_endpoint(self, name):
         """The endpoint and the stream id, while the receiver runs and both are known."""
@@ -534,15 +590,24 @@ class SignalsReceiver:
             return {"format": "email", "email": email.lower()}
         return None
 
-    def _subject_call(self, endpoint, body, what):
-        """One subject call. A refusal is logged and never fails sign-in. 200, 201 and 204 succeed."""
+    def _subject_call(self, endpoint, body, what, add=True):
+        """One subject call, counted in health(). A refusal is logged and never fails sign-in.
+        200, 201 and 204 succeed. The person's identifier stays out of the line."""
         try:
             answer = self._call("POST", endpoint, body)
             if answer["status"] in (200, 201, 204):
+                self._count(**({"add_subjects_added": 1} if add else {"add_subjects_removed": 1}))
                 return True
-            self._note(f"ssf: {what} answered {answer['status']}: {json.dumps(answer['json'])[:300]}")
+            line = f"ssf: {what} answered {answer['status']}: {json.dumps(answer['json'])[:300]}"
+            if 400 <= answer["status"] < 500:
+                self._count(add_subject_refusals=1, last_subject_error=line)
+            else:
+                self._count(add_subject_failures=1, last_subject_error=line)
+            self._note(line)
         except Exception as err:
-            self._note(f"ssf: {what} failed: {err}")
+            line = f"ssf: {what} failed: {err}"
+            self._count(add_subject_failures=1, last_subject_error=line)
+            self._note(line)
         return False
 
     def _note(self, line):
@@ -553,6 +618,28 @@ class SignalsReceiver:
                 pass
             return
         self._log.warn(line)
+
+
+def _new_health(poll_interval_ms):
+    return {
+        "started_at": None,
+        "last_poll_at": None,
+        "last_success_at": None,
+        "last_error": "",
+        "last_error_at": None,
+        "consecutive_failures": 0,
+        "polls": 0,
+        "failed_polls": 0,
+        "sets_accepted": 0,
+        "sets_refused": 0,
+        "sessions_ended": 0,
+        "poll_interval_ms": poll_interval_ms,
+        "subjects_added": 0,
+        "subjects_removed": 0,
+        "subject_refusals": 0,
+        "subject_failures": 0,
+        "last_subject_error": "",
+    }
 
 
 def _party_pep(party):

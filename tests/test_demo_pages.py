@@ -185,3 +185,33 @@ def test_protected_pages_follow_the_decision():
             sys.modules.pop("iya_pep", None)
         else:
             sys.modules["iya_pep"] = saved
+
+
+def test_preferred_username_is_filled_from_userinfo_at_the_callback():
+    # As Rust's demo (fill_from_userinfo): the code flow's ID token carries no
+    # profile claims, so the empty ones come from UserInfo, the session cache
+    # is updated, and the PEP's subject id is the username, not the sub.
+    from oidc_caep_risc.pep import subject_id
+
+    kept = {}
+
+    class Party:
+        def remember_session(self, sid, login):
+            kept[sid] = dict(login)
+
+    login = {"subject": "urn:uuid:1", "issuer": "https://sts", "access_token": "a", "claims": {"sub": "urn:uuid:1"}}
+    assert subject_id(login) == "urn:uuid:1"
+    info = {"sub": "urn:uuid:1", "preferred_username": "ada", "name": "Ada L", "email": "ada@example.com"}
+    assert demo.fill_from_userinfo(Party(), "s1", login, info) is True
+    assert login["preferred_username"] == "ada" and login["name"] == "Ada L" and login["email"] == "ada@example.com"
+    assert kept["s1"]["preferred_username"] == "ada"
+    assert subject_id(demo._shown(login)) == "ada"
+    assert "access_token" not in demo._shown(login)
+    # The ID token's own values are kept, and a refused UserInfo changes nothing.
+    named = {"subject": "s", "preferred_username": "from-token", "email": "e@x", "name": "N", "access_token": "a"}
+    assert demo.fill_from_userinfo(Party(), "s2", named, {"preferred_username": "other", "name": "O", "email": "o@x"}) is False
+    assert named["preferred_username"] == "from-token"
+    assert demo.fill_from_userinfo(Party(), "s3", {"subject": "s"}, {}) is False
+    only_username = {"subject": "s", "access_token": "a"}
+    assert demo.fill_from_userinfo(Party(), "s4", only_username, {"username": "bob"}) is True
+    assert only_username["preferred_username"] == "bob"

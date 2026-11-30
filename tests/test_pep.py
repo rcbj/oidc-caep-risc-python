@@ -156,6 +156,10 @@ def test_a_section_needs_the_package():
     finally:
         _restore(saved)
     assert caught.value.code == "config"
+    # The package is the optional pep extra; the message says how to enable it.
+    assert "pep is configured, and the iya-pep package is not installed" in str(caught.value)
+    assert 'oidc-caep-risc[pep]' in str(caught.value)
+    assert "develop" not in str(caught.value)
 
 
 def test_resolve_config_keeps_a_pep_section_and_add_subjects_only_when_named():

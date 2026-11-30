@@ -4,33 +4,31 @@
 # The demo image below does not run it.
 FROM python:3.11-slim AS test
 WORKDIR /src
-COPY pyproject.toml README.md LICENSE VERSION ./
+COPY pyproject.toml README.md LICENSE VERSION requirements-pep.txt ./
 COPY src src
 COPY tests tests
 COPY scripts scripts
 COPY demo/oidc.json demo/oidc.json
 COPY demo demo
-# Pin: iya-pep @ develop (https://github.com/rcbj/iya-pep-python). Not on PyPI yet.
-# git is how pip clones that pin. An install that fails fails the build: the
-# PEP tests need the package, and a suite that skips them is not a pass.
-# The pin stays develop.
+# iya-pep is the optional pep extra, pinned to one iya-pep-python commit in
+# requirements-pep.txt (never a branch). git is how pip fetches that pin. An
+# install that fails fails the build: the PEP tests need the package, and a
+# suite that skips them is not a pass.
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
- && pip install --no-cache-dir ".[dev]" \
- && pip install --no-cache-dir "iya-pep @ git+https://github.com/rcbj/iya-pep-python.git@develop" \
+ && pip install --no-cache-dir -r requirements-pep.txt ".[dev,pep]" \
  && pytest
 
 FROM python:3.11-slim
 WORKDIR /app
-COPY pyproject.toml README.md LICENSE VERSION ./
+COPY pyproject.toml README.md LICENSE VERSION requirements-pep.txt ./
 COPY src src
-# The same develop pin as the test stage, and the same rule: an install that
-# fails fails the build. git clones that pin; openssl is what --pep uses to
-# make the PEP key.
+# The same pin as the test stage, and the same rule: an install that fails
+# fails the build. git fetches that pin; openssl is what --pep uses to make
+# the PEP key.
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates openssl \
  && rm -rf /var/lib/apt/lists/* \
- && pip install --no-cache-dir . \
- && pip install --no-cache-dir "iya-pep @ git+https://github.com/rcbj/iya-pep-python.git@develop"
+ && pip install --no-cache-dir -r requirements-pep.txt ".[pep]"
 COPY scripts scripts
 # The demo, and with it tlsCa's file: demo/generated/idp-ca.pem, the iya-sts
 # listener CA trust chain scripts/configure_iya_sts.py saved. The image trusts
