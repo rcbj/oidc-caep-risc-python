@@ -61,7 +61,7 @@ api xacml/issue-pep-credential "$(jq -n --rawfile csr pep-key.csr \
   '{name: "pep-orders", csr: $csr, application: "<client id>"}')"
 ```
 
-The key must be the PEP's own. This library refuses a `pep.assertionKey` whose JWK thumbprint equals the `private_key_jwt` key, and one that equals the DPoP key. The messages are `pep.assertionKey is the private_key_jwt key; the PEP needs a key of its own` and `pep.assertionKey is the DPoP key; the PEP needs a key of its own`.
+The key must be the PEP's own. This library refuses a `pep.assertionKey` whose JWK thumbprint equals the `private_key_jwt` key, and one that equals the DPoP key. The `private_key_jwt` key is the one loaded from `privateKeyPem` or passed as `RelyingParty(..., key=...)`. The messages are `pep.assertionKey is the private_key_jwt key; the PEP needs a key of its own` and `pep.assertionKey is the DPoP key; the PEP needs a key of its own`. A thumbprint that cannot be computed, the PEP's or the application's, refuses the configuration too: the check fails closed.
 
 ### 4. Declare the claims your policy reads
 
@@ -87,7 +87,7 @@ If the application restricts its streams with `ssfAllowedEvents`, add `urn:iya:s
 pip install "iya-pep @ git+https://github.com/rcbj/iya-pep-python.git@develop"
 ```
 
-The pin is the `develop` branch. `iya-pep` is not on PyPI yet, so it is not in this package's `install_requires`. The Docker `test` and demo stages install that URL and, if the repository does not answer, continue. The engine tests then skip. A `pep` section with the package missing fails at startup with a message that names `iya-pep`. This library stays on `develop` until `iya-pep` is published: a merge to `main` publishes `oidc-caep-risc`.
+The pin is the `develop` branch. `iya-pep` is not on PyPI yet, so it is not in this package's `install_requires`. The Docker `test` and demo stages install that URL, and a failed install fails the build. A `pep` section with the package missing fails at startup with a message that names `iya-pep`. This library stays on `develop` until `iya-pep` is published: a merge to `main` publishes `oidc-caep-risc`.
 
 JSON members are camelCase and are the same names `PepConfig.from_json` reads.
 
@@ -131,7 +131,7 @@ if decision.is_permit():
     ...
 ```
 
-`decide_session(session_id, access)` uses the sign-in kept for that session. A session that is gone is a Deny (`no signed-in session`) and is not asked of the PDP. With no `pep` section, both raise `OidcError` (`config`, `no pep section is configured`).
+`decide_session(session_id, access)` uses the sign-in kept for that session. A session that is gone is a Deny (`no signed-in session`) and is not asked of the PDP. With no `pep` section, both return Unavailable (403, `no pep section is configured`): nothing permits by default.
 
 Whether the person is signed in at all is the application's question, asked first. The demo answers that with 401.
 

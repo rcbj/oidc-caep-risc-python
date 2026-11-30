@@ -3,8 +3,9 @@
 """AuthZEN through the embedded PEP.
 
 The case table is tests/authzen_cases.json. The shape of that table is checked
-here without iya-pep. Decisions, against a stub PDP, run when iya_pep.Pep is
-installed. scripts/live_authzen.py is the live half: central must equal local.
+here. Decisions, against a stub PDP, run with iya_pep, which the test image
+installs; without it they fail rather than skip. scripts/live_authzen.py is
+the live half: central must equal local.
 """
 
 import json
@@ -306,15 +307,8 @@ def _key_file(directory, name):
 
 
 def test_the_table_decides_as_expected_in_local_mode(tmp_path):
-    iya = pytest.importorskip("iya_pep")
-    pep_cls = getattr(iya, "Pep", None)
-    if pep_cls is None:
-        try:
-            from iya_pep.pep import Pep as pep_cls
-        except ImportError:
-            pytest.skip("iya_pep.Pep is not published yet")
-    if pep_cls is None:
-        pytest.skip("iya_pep.Pep is not published yet")
+    # The package is installed in the test image; a missing package fails here.
+    import iya_pep as iya
     from oidc_caep_risc import RelyingParty
     access_cls = iya.Access if hasattr(iya, "Access") else __import__("iya_pep.access", fromlist=["Access"]).Access
     cases = table()

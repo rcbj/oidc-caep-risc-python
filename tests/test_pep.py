@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: MIT
 """The embedded PEP's wiring. The engine is iya-pep's own suite.
 
-These tests use a stand-in for iya_pep, so they run when that package is not
-installed yet. A present pep section with the package missing is refused.
+Most of these use a stand-in for iya_pep. The key refusal uses the real
+package, so it compares real JWK thumbprints. A present pep section with the
+package missing is refused.
 """
 
 import json
@@ -13,12 +14,13 @@ from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
 from oidc_caep_risc import OidcError, RelyingParty, SignalsReceiver, resolve_config
 from oidc_caep_risc.pep import (
     POLICIES_CHANGED_EVENT,
     closed_deny,
+    public_jwk,
     status_dict,
     stream_state,
     subject_id,
@@ -177,30 +179,91 @@ def test_resolve_config_keeps_a_pep_section_and_add_subjects_only_when_named():
         resolve_config({**file, "signals": False, "ssf": {"addSubjects": "yes"}}, directory)
 
 
-def test_the_pep_key_must_differ_from_the_applications_keys():
-    package, saved = _install_fake(lambda jwk: "same")
-    try:
-        with pytest.raises(OidcError, match="pep.assertionKey is the private_key_jwt key") as caught:
-            RelyingParty.create(_base(privateKeyPem=_RSA, pep={"name": "pep-demo", "assertionKey": "pep.pem", "pdpUrl": "https://idp.example"}))
-        assert caught.value.code == "config"
-        assert str(caught.value) == "pep.assertionKey is the private_key_jwt key; the PEP needs a key of its own"
+# The key refusal runs against the real iya-pep package, so it compares real
+# JWK thumbprints. Every PEP below points at a closed local port: a refusal
+# comes before anything is sent.
+_ED = _pem(ed25519.Ed25519PrivateKey.generate())
 
-        def thumb(jwk):
-            if isinstance(jwk, dict) and jwk.get("kty") == "EC":
-                return "same"
-            return "app-rsa"
 
-        package.jwk_thumbprint = thumb
-        with pytest.raises(OidcError, match="pep.assertionKey is the DPoP key") as caught:
-            RelyingParty.create(_base(
-                dpop="always",
-                dpopKey=_EC,
-                privateKeyPem=_RSA,
-                pep={"name": "pep-demo", "assertionKey": "pep.pem", "pdpUrl": "https://idp.example"},
-            ))
-        assert str(caught.value) == "pep.assertionKey is the DPoP key; the PEP needs a key of its own"
-    finally:
-        _restore(saved)
+def _real_section(tmp_path, pem, name="pep.pem"):
+    path = tmp_path / name
+    path.write_text(pem, encoding="utf-8")
+    path.chmod(0o600)
+    return {"name": "pep-demo", "assertionKey": str(path), "pdpUrl": "http://127.0.0.1:9"}
+
+
+def test_the_pep_key_must_differ_from_the_private_key_jwt_key(tmp_path):
+    with pytest.raises(OidcError, match="pep.assertionKey is the private_key_jwt key") as caught:
+        RelyingParty.create(_base(privateKeyPem=_RSA, pep=_real_section(tmp_path, _RSA)))
+    assert caught.value.code == "config"
+    assert str(caught.value) == "pep.assertionKey is the private_key_jwt key; the PEP needs a key of its own"
+
+
+def test_the_pep_key_must_differ_from_an_ec_private_key_jwt_key(tmp_path):
+    with pytest.raises(OidcError, match="pep.assertionKey is the private_key_jwt key"):
+        RelyingParty.create(_base(privateKeyPem=_EC, privateKeyAlg="ES256", pep=_real_section(tmp_path, _EC)))
+
+
+def test_the_pep_key_must_differ_from_the_dpop_key(tmp_path):
+    with pytest.raises(OidcError, match="pep.assertionKey is the DPoP key") as caught:
+        RelyingParty.create(_base(
+            dpop="always",
+            dpopKey=_EC,
+            privateKeyPem=_RSA,
+            pep=_real_section(tmp_path, _EC),
+        ))
+    assert str(caught.value) == "pep.assertionKey is the DPoP key; the PEP needs a key of its own"
+
+
+def test_a_key_passed_to_the_constructor_is_compared(tmp_path):
+    from oidc_caep_risc.keys import load_private_key
+
+    key = load_private_key(_RSA, "RS256")
+    config = _base(pep=_real_section(tmp_path, _RSA))
+    with pytest.raises(OidcError, match="pep.assertionKey is the private_key_jwt key"):
+        RelyingParty(config, config["metadata"], key=key)
+
+
+def test_a_key_whose_thumbprint_cannot_be_computed_is_refused(tmp_path, monkeypatch):
+    import iya_pep
+    from oidc_caep_risc.pep import build
+
+    config = _base(privateKeyPem=_RSA, pep=_real_section(tmp_path, _EC))
+    monkeypatch.setattr(iya_pep, "jwk_thumbprint", lambda jwk: None)
+    with pytest.raises(OidcError, match="could not be computed") as caught:
+        build(config, config["metadata"])
+    assert caught.value.code == "config"
+
+
+def test_an_ed25519_key_is_compared(tmp_path, monkeypatch):
+    import iya_pep
+    from oidc_caep_risc.keys import load_private_key
+    from oidc_caep_risc.pep import build
+
+    config = _base(pep=_real_section(tmp_path, _EC))
+    monkeypatch.setattr(iya_pep.Pep, "key_thumbprint", lambda self: iya_pep.jwk_thumbprint(public_jwk(_ED)))
+    with pytest.raises(OidcError, match="pep.assertionKey is the private_key_jwt key"):
+        build(config, config["metadata"], key=load_private_key(_ED, "EdDSA"))
+
+
+def test_a_pep_key_without_a_thumbprint_is_refused(tmp_path, monkeypatch):
+    import iya_pep
+    from oidc_caep_risc.pep import build
+
+    config = _base(privateKeyPem=_RSA, pep=_real_section(tmp_path, _EC))
+    monkeypatch.setattr(iya_pep.Pep, "key_thumbprint", lambda self: "")
+    with pytest.raises(OidcError, match="could not be computed") as caught:
+        build(config, config["metadata"])
+    assert caught.value.code == "config"
+
+
+def test_distinct_keys_are_accepted(tmp_path):
+    from oidc_caep_risc.keys import load_private_key
+    from oidc_caep_risc.pep import build
+
+    config = _base(privateKeyPem=_RSA, pep=_real_section(tmp_path, _EC))
+    pep = build(config, config["metadata"], key=load_private_key(_RSA, "RS256"))
+    assert pep is not None and pep.key_thumbprint()
 
 
 def test_a_distinct_key_starts_and_the_section_inherits_defaults():
@@ -220,10 +283,15 @@ def test_a_distinct_key_starts_and_the_section_inherits_defaults():
     assert pep.config().signals is False
     assert "BEGIN CERTIFICATE" in pep.config().tls_ca
     assert pep.config().mode == "local"
+
+def test_with_no_pep_section_a_decision_is_unavailable():
     off = RelyingParty.create(_base())
     assert off.pep() is None
-    with pytest.raises(OidcError, match="no pep section is configured"):
-        off.decide({"subject": "sub"}, object())
+    for decision in (off.decide({"subject": "sub"}, object()), off.decide_session("no-such-session", object())):
+        assert decision.http_status() == 403
+        assert decision.is_permit() is False
+        assert str(getattr(decision.kind(), "value", decision.kind())).upper() == "UNAVAILABLE"
+        assert decision.why() == "no pep section is configured"
 
 
 def test_decide_session_denies_a_missing_sign_in_without_the_package():
