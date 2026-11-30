@@ -82,6 +82,45 @@ class RelyingParty:
         self.sessions = session_store if session_store is not None else MemorySessionTokenStore()
         self._session_locks = {}
         self._session_locks_guard = threading.Lock()
+        from .pep import build as build_pep
+        self._pep = build_pep(config, metadata, self._dpop)
+        if self._pep is not None:
+            try:
+                self._pep.start()
+            except OidcError:
+                raise
+            except Exception as err:
+                from .pep import _detail
+                raise OidcError("config", _detail(err), cause=err) from err
+
+    def pep(self):
+        """The embedded PEP, or None when the configuration has no pep section."""
+        return self._pep
+
+    def decide(self, login, access, userinfo=None):
+        """One access for a sign-in. With no pep section this raises OidcError.
+
+        userinfo claims are laid over the ID token's. pep.decide itself never throws;
+        a failure it reports is a decision whose http_status() is 403.
+        """
+        if self._pep is None:
+            raise OidcError("config", "no pep section is configured")
+        from .pep import subject_with_userinfo
+        return self._pep.decide(subject_with_userinfo(login, userinfo), access)
+
+    def decide_session(self, session_id, access, userinfo=None):
+        """decide for the sign-in kept under session_id.
+
+        A session that has ended (signed out, or removed by a session-revoked event)
+        is a Deny and is not asked of the PDP. http_status() is 403.
+        """
+        if self._pep is None:
+            raise OidcError("config", "no pep section is configured")
+        login = self.session(session_id)
+        if not isinstance(login, dict) or not login.get("subject"):
+            from .pep import closed_deny
+            return closed_deny("no signed-in session")
+        return self.decide(login, access, userinfo)
 
     @property
     def dpop(self):

@@ -10,6 +10,7 @@ import time
 from ..backchannel import send
 from ..discovery import well_known_urls
 from ..errors import OidcError
+from ..pep import POLICIES_CHANGED_EVENT, application_of, stream_state, wants_events
 from .events import DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, subject_of
 from .jws import verify_compact_jws
 from .session_index import MemorySessionIndex
@@ -33,7 +34,7 @@ class SignalsReceiver:
 
     def __init__(self, transmitter, on_end_sessions, tls=None, headers=None, events_requested=None,
                  end_on=None, session_index=None, description=None, poll_interval_ms=5000, max_events=50, log=None,
-                 relying_party=None, scope="ssf.manage"):
+                 relying_party=None, scope="ssf.manage", on_error=None):
         """relying_party: the RelyingParty whose client-credentials token (scope) authorizes every
         call to the transmitter. A DPoP-bound token goes with a DPoP proof on each call, and the
         sessions an event ends are also removed from that client's session token cache. Without
@@ -49,6 +50,9 @@ class SignalsReceiver:
         self._rp = relying_party
         self._scope = scope
         self._events_requested = list(events_requested or DEFAULT_EVENTS_REQUESTED)
+        self._add_subjects = _subjects_on(relying_party)
+        if _wants(relying_party) and POLICIES_CHANGED_EVENT not in self._events_requested:
+            self._events_requested.append(POLICIES_CHANGED_EVENT)
         self._end_on = list(end_on or DEFAULT_ENDING_EVENTS)
         self._description = description
         self._poll_interval_ms = poll_interval_ms
@@ -63,6 +67,12 @@ class SignalsReceiver:
         self._ack = []
         self._errs = {}
         self._handlers = {}
+        self._on_error = on_error
+        self._added = set()
+        self._added_lock = threading.Lock()
+        self._pep_stream = None
+        if _wants(relying_party):
+            self.on(POLICIES_CHANGED_EVENT, self._policy_event)
         self._lock = threading.Lock()
         self._inflight = None
         self._stop = threading.Event()
@@ -74,12 +84,27 @@ class SignalsReceiver:
         return self._stream
 
     def track(self, session):
-        """Remembers a local session after a sign-in."""
-        self._index.add(session)
+        """Remembers a local session after a sign-in.
+
+        Add Subject runs on this thread and is never retried. A refusal does not fail sign-in.
+        """
+        previous = self._index.add(session)
+        try:
+            if previous is not None:
+                self._subject_gone(previous)
+            self._subject_added(session)
+        except Exception as err:
+            self._note(f"ssf: Add Subject failed: {err}")
 
     def untrack(self, local_id):
-        """Forgets a local session, after a sign-out."""
-        self._index.remove(local_id)
+        """Forgets a local session, after a sign-out. Remove Subject does not fail sign-out."""
+        gone = self._index.remove(local_id)
+        if gone is None:
+            return
+        try:
+            self._subject_gone(gone)
+        except Exception as err:
+            self._note(f"ssf: Remove Subject failed: {err}")
 
     def on(self, event_type, handler):
         """Adds a handler for one event type, or '*' for every event."""
@@ -148,7 +173,7 @@ class SignalsReceiver:
             all_streams = raw if isinstance(raw, list) else ([raw] if raw else [])
             for stream in all_streams:
                 if isinstance(stream, dict) and stream.get("delivery", {}).get("method") == _POLL_METHOD and stream.get("stream_id"):
-                    return stream
+                    return self._with_requested_events(stream, endpoint)
         elif listed["status"] != 404:
             raise OidcError("ssf", f"listing the streams at {endpoint} answered {listed['status']}: {json.dumps(listed['json'])[:300]}")
         body = {"delivery": {"method": _POLL_METHOD}, "events_requested": self._events_requested}
@@ -172,6 +197,12 @@ class SignalsReceiver:
             raise OidcError("ssf", "the stream has no poll endpoint_url")
         self._running = True
         self._stop.clear()
+        self._remember_pep_stream(self._stream)
+        self._report_pep(self._pep_stream)
+        # pep-policies-changed is about the application, so the application is a subject and is never removed.
+        self._application_added()
+        for session in self._index.live():
+            self._subject_added(session)
         delivered = self._stream.get("events_delivered") or []
         self._log.info(
             f"ssf: polling stream {self._stream.get('stream_id')} at {delivery.get('endpoint_url')}, delivering {len(delivered)} event type(s)"
@@ -186,6 +217,7 @@ class SignalsReceiver:
         poll instead of joining the one start() already had in flight.
         """
         self._running = False
+        self._report_pep(stream_state("down"))
         self._stop.set()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
@@ -230,7 +262,9 @@ class SignalsReceiver:
         inflight["done"].wait()
         holder = inflight["holder"]
         if "error" in holder:
+            self._report_pep(stream_state("down"))
             raise holder["error"]
+        self._report_pep(self._pep_stream)
         return holder.get("result")
 
     def _poll_now(self):
@@ -312,7 +346,12 @@ class SignalsReceiver:
                     event["ended"] = False
                 if event["ended"]:
                     for local_id in sessions:
-                        self._index.remove(local_id)
+                        gone = self._index.remove(local_id)
+                        if gone is not None:
+                            try:
+                                self._subject_gone(gone)
+                            except Exception as err:
+                                self._note(f"ssf: Remove Subject failed: {err}")
                         if self._rp is not None:
                             self._rp.forget_session(local_id)
             for handler in list(self._handlers.get(event_type, [])) + list(self._handlers.get("*", [])):
@@ -345,3 +384,206 @@ class SignalsReceiver:
         answer = self._call("POST", endpoint, body)
         if answer["status"] not in (200, 204):
             raise OidcError("ssf", f"verification answered {answer['status']}")
+
+    def _with_requested_events(self, stream, endpoint):
+        """PATCH a reused stream with event types it does not yet carry.
+
+        A refusal is logged and the receiver still starts. When neither
+        events_requested nor events_delivered is a list, the stream is left alone.
+        """
+        requested = stream.get("events_requested")
+        if not isinstance(requested, list):
+            requested = stream.get("events_delivered")
+        if not isinstance(requested, list):
+            return stream
+        have = [str(item) for item in requested]
+        missing = [event for event in self._events_requested if event not in have]
+        if not missing:
+            return stream
+        body = {"stream_id": stream.get("stream_id"), "events_requested": have + missing}
+        try:
+            updated = self._call("PATCH", endpoint, body)
+            parsed = updated["json"] if isinstance(updated["json"], dict) else None
+            if updated["status"] == 200 and parsed and str(parsed.get("stream_id")) == str(stream.get("stream_id")):
+                if not parsed.get("delivery") and stream.get("delivery"):
+                    parsed["delivery"] = stream["delivery"]
+                return parsed
+            self._note(
+                f"ssf: adding {', '.join(missing)} to stream {stream.get('stream_id')} answered {updated['status']}: {json.dumps(updated['json'])[:300]}"
+            )
+        except Exception as err:
+            self._note(f"ssf: adding {', '.join(missing)} to stream {stream.get('stream_id')} failed: {err}")
+        return stream
+
+    def _policy_event(self, event):
+        pep = _party_pep(self._rp)
+        if pep is None or not hasattr(pep, "on_policy_event"):
+            return
+        payload = event.get("payload") if isinstance(event, dict) else None
+        try:
+            pep.on_policy_event({} if payload is None else payload)
+        except Exception as err:
+            self._note(f"ssf: handing pep-policies-changed to the PEP failed: {err}")
+
+    def _remember_pep_stream(self, stream):
+        if not _wants(self._rp):
+            return
+        delivered = _contains_policy(stream.get("events_delivered"))
+        requested = _contains_policy(stream.get("events_requested"))
+        carried = delivered if delivered is not None else (requested is None or requested)
+        self._pep_stream = stream_state("requested" if carried else "excluded")
+
+    def _report_pep(self, state):
+        if not _wants(self._rp) or state is None:
+            return
+        pep = _party_pep(self._rp)
+        if pep is None or not hasattr(pep, "set_event_stream"):
+            return
+        try:
+            pep.set_event_stream(state)
+        except Exception as err:
+            self._note(f"ssf: reporting the PEP's stream failed: {err}")
+
+    def _application_added(self):
+        if not self._add_subjects or not _wants(self._rp):
+            return
+        application = application_of(_party_pep(self._rp))
+        if not application:
+            return
+        where = self._subject_endpoint("add_subject_endpoint")
+        if where is None:
+            return
+        subject = {"format": "opaque", "id": application}
+        self._subject_call(where[0], {
+            "stream_id": where[1],
+            "subject": subject,
+            "verified": True,
+        }, f"Add Subject (opaque) for the application on stream {where[1]}")
+
+    def _subject_added(self, session):
+        if not self._add_subjects:
+            return
+        with self._added_lock:
+            self._subject_added_held(session)
+
+    def _subject_added_held(self, session):
+        where = self._subject_endpoint("add_subject_endpoint")
+        if where is None:
+            return
+        subject = self._subject_of_session(session)
+        if subject is None:
+            return
+        key = json.dumps(subject, sort_keys=True, separators=(",", ":"))
+        if key in self._added:
+            return
+        if self._subject_call(where[0], {
+            "stream_id": where[1],
+            "subject": subject,
+            "verified": True,
+        }, f"Add Subject ({subject.get('format')}) for a signed-in person on stream {where[1]}"):
+            self._added.add(key)
+
+    def _subject_gone(self, session):
+        if not self._add_subjects:
+            return
+        with self._added_lock:
+            self._subject_gone_held(session)
+
+    def _subject_gone_held(self, session):
+        subject = self._subject_of_session(session)
+        if subject is None:
+            return
+        key = json.dumps(subject, sort_keys=True, separators=(",", ":"))
+        if key not in self._added:
+            return
+        for other in self._index.live():
+            still = self._subject_of_session(other)
+            if still is not None and json.dumps(still, sort_keys=True, separators=(",", ":")) == key:
+                return
+        where = self._subject_endpoint("remove_subject_endpoint")
+        if where is None:
+            return
+        self._added.discard(key)
+        self._subject_call(where[0], {
+            "stream_id": where[1],
+            "subject": subject,
+        }, f"Remove Subject ({subject.get('format')}) for a signed-out person on stream {where[1]}")
+
+    def _subject_endpoint(self, name):
+        """The endpoint and the stream id, while the receiver runs and both are known."""
+        if not self._running or not isinstance(self._config, dict) or not isinstance(self._stream, dict):
+            return None
+        endpoint = self._config.get(name)
+        stream_id = self._stream.get("stream_id")
+        if not isinstance(endpoint, str) or not endpoint or not stream_id:
+            return None
+        return (endpoint, str(stream_id))
+
+    def _subject_of_session(self, session):
+        """iss_sub with the transmitter's issuer when the person is known, else email."""
+        if not isinstance(session, dict) or not isinstance(self._config, dict):
+            return None
+        issuer = str(self._config.get("issuer") or "")
+        person = session.get("person")
+        if isinstance(person, str) and person:
+            if not issuer:
+                return None
+            return {"format": "iss_sub", "iss": issuer, "sub": person}
+        email = session.get("email")
+        if isinstance(email, str) and email:
+            return {"format": "email", "email": email.lower()}
+        return None
+
+    def _subject_call(self, endpoint, body, what):
+        """One subject call. A refusal is logged and never fails sign-in. 200, 201 and 204 succeed."""
+        try:
+            answer = self._call("POST", endpoint, body)
+            if answer["status"] in (200, 201, 204):
+                return True
+            self._note(f"ssf: {what} answered {answer['status']}: {json.dumps(answer['json'])[:300]}")
+        except Exception as err:
+            self._note(f"ssf: {what} failed: {err}")
+        return False
+
+    def _note(self, line):
+        if self._on_error is not None:
+            try:
+                self._on_error(line)
+            except Exception:
+                pass
+            return
+        self._log.warn(line)
+
+
+def _party_pep(party):
+    if party is None:
+        return None
+    accessor = getattr(party, "pep", None)
+    if callable(accessor):
+        try:
+            return accessor()
+        except TypeError:
+            return accessor
+    return accessor
+
+
+def _wants(party):
+    pep = _party_pep(party)
+    return pep is not None and wants_events(pep)
+
+
+def _contains_policy(items):
+    if not isinstance(items, list):
+        return None
+    return any(str(item) == POLICIES_CHANGED_EVENT for item in items)
+
+
+def _subjects_on(party):
+    """ssf.addSubjects false turns Add Subject and Remove Subject off. The default is on."""
+    if party is None:
+        return True
+    config = getattr(party, "config", None) or {}
+    ssf = config.get("ssf") if isinstance(config, dict) else None
+    if not isinstance(ssf, dict):
+        return True
+    return ssf.get("addSubjects") is not False
