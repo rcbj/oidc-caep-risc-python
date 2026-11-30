@@ -24,14 +24,18 @@ _OWN_KEY = "pep.assertionKey is the private_key_jwt key; the PEP needs a key of 
 _DPOP_KEY = "pep.assertionKey is the DPoP key; the PEP needs a key of its own"
 
 
-class _ClosedDeny:
-    """A Deny used when decide_session finds no sign-in. http_status is 403."""
+class _Closed:
+    """A decision that was not asked of the PDP, when iya_pep is not installed. http_status is 403."""
 
-    def __init__(self, why):
-        self.why = why
+    def __init__(self, kind, why):
+        self._kind = kind
+        self._why = why
 
     def kind(self):
-        return "DENY"
+        return self._kind
+
+    def why(self):
+        return self._why
 
     def is_permit(self):
         return False
@@ -80,18 +84,30 @@ def _export(pkg):
 
 def closed_deny(why="no signed-in session"):
     """A Deny that was not asked of the PDP. The package's Decision.deny when it has one."""
+    return _closed("deny", why)
+
+
+def unavailable(why="no pep section is configured"):
+    """An Unavailable that was not asked of the PDP (403), as Rust's Decision::Unavailable."""
+    return _closed("unavailable", why)
+
+
+def _closed(kind, why):
     try:
         iya_pep = _iya()
     except ImportError:
-        return _ClosedDeny(why)
+        return _Closed(kind.upper(), why)
     decision = getattr(iya_pep, "Decision", None)
-    if decision is not None and hasattr(decision, "deny"):
-        return decision.deny(why)
-    return _ClosedDeny(why)
+    if decision is not None and hasattr(decision, kind):
+        return getattr(decision, kind)(why)
+    return _Closed(kind.upper(), why)
 
 
-def build(config, metadata, dpop=None):
+def build(config, metadata, dpop=None, key=None):
     """The PEP for this configuration, or None when there is no pep section.
+
+    key is the private_key_jwt key the relying party loaded or was given;
+    privateKeyPem in config is compared as well.
 
     Starts nothing. The caller starts it. A section that is not an object is refused
     before the package is imported.
@@ -127,7 +143,7 @@ def build(config, metadata, dpop=None):
         raise
     except Exception as err:
         raise OidcError("config", _detail(err), cause=err) from err
-    _refuse_shared_key(iya_pep, pep, config.get("privateKeyPem"), dpop)
+    _refuse_shared_key(iya_pep, pep, key, config.get("privateKeyPem"), dpop)
     return pep
 
 
@@ -157,19 +173,31 @@ def _thumbprint(pep):
     return None
 
 
-def _refuse_shared_key(iya_pep, pep, private_pem, dpop):
-    """The PEP's key thumbprint must differ from the application's keys."""
+def _refuse_shared_key(iya_pep, pep, key, private_pem, dpop):
+    """The PEP's key thumbprint must differ from the application's keys.
+
+    Fails closed: a thumbprint that cannot be computed, the PEP's or a
+    configured key's, refuses the configuration rather than skipping the
+    comparison. Rust compares the RSA private_key_jwt key and the DPoP key;
+    this also compares an EC or Ed25519 private_key_jwt key.
+    """
     thumb = _thumbprint(pep)
-    if not thumb:
-        return
+    if not isinstance(thumb, str) or not thumb:
+        raise OidcError("config", "the PEP key's thumbprint could not be computed, so it cannot be compared with the application's keys")
+    if key is not None:
+        _compare(iya_pep, thumb, public_jwk_of(key), _OWN_KEY, "the private_key_jwt key")
     if isinstance(private_pem, str) and private_pem.strip():
-        own = iya_pep.jwk_thumbprint(public_jwk(private_pem))
-        if own and own == thumb:
-            raise OidcError("config", _OWN_KEY)
+        _compare(iya_pep, thumb, public_jwk(private_pem), _OWN_KEY, "the private_key_jwt key")
     if dpop is not None:
-        own = iya_pep.jwk_thumbprint(getattr(dpop, "public_jwk", None) or {})
-        if own and own == thumb:
-            raise OidcError("config", _DPOP_KEY)
+        _compare(iya_pep, thumb, getattr(dpop, "public_jwk", None), _DPOP_KEY, "the DPoP key")
+
+
+def _compare(iya_pep, thumb, jwk, refusal, what):
+    own = iya_pep.jwk_thumbprint(jwk) if isinstance(jwk, dict) else None
+    if not isinstance(own, str) or not own:
+        raise OidcError("config", f"the thumbprint of {what} could not be computed, so it cannot be compared with the PEP key")
+    if own == thumb:
+        raise OidcError("config", refusal)
 
 
 def public_jwk(pem):
@@ -178,6 +206,13 @@ def public_jwk(pem):
         key = serialization.load_pem_private_key(pem.encode("utf-8"), password=None)
     except Exception as err:
         raise OidcError("config", f"the private key could not be read: {err}", cause=err) from err
+    return public_jwk_of(key)
+
+
+def public_jwk_of(key):
+    """The public JWK of a loaded private key (RSA, EC, or Ed25519), for a thumbprint."""
+    if not isinstance(key, (rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey, ed25519.Ed25519PrivateKey)):
+        raise OidcError("config", "the private key is not an RSA, EC, or Ed25519 key")
     public = key.public_key()
     if isinstance(key, rsa.RSAPrivateKey):
         numbers = public.public_numbers()

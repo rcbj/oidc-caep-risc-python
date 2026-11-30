@@ -64,7 +64,7 @@ rp.forget_session(sid)                                 # sign-out
 
 Ask iya-sts whether a signed-in person may act on a resource, through the embedded Remote PEP (the shared [`iya-pep`](https://github.com/rcbj/iya-pep-python) package; iya-sts [#1206](https://github.com/rcbj/iya-sts/issues/1206)). **[docs/remote-pep.md](docs/remote-pep.md)** is the guide: setting up iya-sts, `central` or `local`, configuration, obligations, policy-change events, and credentials.
 
-There is no feature flag. The PEP is off unless a `pep` object is present. A section with no `mode` is `local`. `pdpUrl` defaults to the provider's issuer and `application` to `clientId`. `iya-pep` is imported only then, and it is not on PyPI yet: the Docker test and demo stages install `iya-pep` from the `develop` branch of `https://github.com/rcbj/iya-pep-python`. Until that install succeeds, a `pep` section fails at startup and the engine tests skip. This library stays on `develop` until the package is published.
+There is no feature flag. The PEP is off unless a `pep` object is present. A section with no `mode` is `local`. `pdpUrl` defaults to the provider's issuer and `application` to `clientId`. `iya-pep` is imported only then, and it is not on PyPI yet: the Docker test and demo stages install `iya-pep` from the `develop` branch of `https://github.com/rcbj/iya-pep-python`. A failed install fails the image build. This library stays on `develop` until the package is published.
 
 ```json
 "pep": { "name": "pep-orders", "mode": "local", "assertionKey": "pep-key.pem" }
@@ -75,7 +75,7 @@ decision = rp.decide_session(session_id, access)
 status = decision.http_status()  # 200 for a Permit, 403 for a Deny or Unavailable
 ```
 
-The PEP's key must be its own. A JWK thumbprint equal to the `private_key_jwt` key, or equal to the DPoP key, is refused. The subject id is the `username` claim, then `preferred_username`, then `sub`. UserInfo is laid over the ID token claims. Every PEP failure is 403. `decide` does not throw for one. With no `pep` section, `decide` raises `OidcError`. A `SignalsReceiver` given the relying party asks its stream for `pep-policies-changed`, adds and removes subjects, adds the application as `{"format":"opaque","id":"<application>"}` (and does not remove it), and tells the PEP whether the stream is `requested`, `excluded`, or `down`.
+The PEP's key must be its own. A JWK thumbprint equal to the `private_key_jwt` key, or equal to the DPoP key, is refused. The subject id is the `username` claim, then `preferred_username`, then `sub`. UserInfo is laid over the ID token claims. Every PEP failure is 403. `decide` does not throw for one. With no `pep` section, `decide` returns Unavailable (403). A `SignalsReceiver` given the relying party asks its stream for `pep-policies-changed`, adds and removes subjects, adds the application as `{"format":"opaque","id":"<application>"}` (and does not remove it), and tells the PEP whether the stream is `requested`, `excluded`, or `down`.
 
 The demo protects `GET /attribute-protected` and `/orders/<id>` (any other method on an order is `write`). No sign-in is 401. The decision's `http_status()` is the response status.
 
@@ -114,7 +114,7 @@ The PEP is a separate client. [docs/remote-pep.md](docs/remote-pep.md) has the d
 | Service account | `pep-oidc-demo` (`--pep-name`), no password, member of `remote-peps` | The PEP's identity at iya-sts |
 | The PEP's key | `pep.assertionKey` → `generated/pep-key.pem` (0600), made by the install script with `openssl`, never printed, never in the image | The PEP's assertion and its DPoP proofs |
 
-The library refuses a PEP key whose JWK thumbprint equals the application's `private_key_jwt` key or its DPoP key.
+The library refuses a PEP key whose JWK thumbprint equals the application's `private_key_jwt` key (from `privateKeyPem` or passed as `key=`) or its DPoP key, and refuses a configuration where either thumbprint cannot be computed.
 
 ### Install-time only
 
