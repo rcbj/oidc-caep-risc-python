@@ -139,6 +139,9 @@ def _start_provider():
         "token_type": None,
         "refresh_fails": False,
         "seen": [],
+        # Requests per path, for the single-flight tests.
+        "hits": {},
+        "hits_lock": threading.Lock(),
     }
     codes = {}
     refresh = {}
@@ -253,6 +256,8 @@ def _start_provider():
             text = self.rfile.read(length).decode() if length else ""
             url = urlsplit(self.path)
             path = url.path
+            with stub["hits_lock"]:
+                stub["hits"][path] = stub["hits"].get(path, 0) + 1
             if path == "/.well-known/openid-configuration":
                 return self._json(200, metadata())
             if path == "/jwks":
@@ -308,7 +313,11 @@ def _start_provider():
                 challenge = (params.get("code_challenge") or [""])[0]
                 if (params.get("code_challenge_method") or [""])[0] != "S256" or not challenge:
                     return self._json(400, {"error": "invalid_request"})
-                row = {"sub": "user-1", "email": "user-1@example.com", "sid": "sid-1", "nonce": (params.get("nonce") or [""])[0]}
+                # A login_hint names the person who signs in, so the
+                # concurrency tests can sign several people in at once.
+                hint = (params.get("login_hint") or [""])[0]
+                person = hint or "user-1"
+                row = {"sub": person, "email": f"{person}@example.com", "sid": f"sid-{hint}" if hint else "sid-1", "nonce": (params.get("nonce") or [""])[0]}
                 code = os.urandom(16).hex()
                 codes[code] = {**row, "redirect": redirect, "challenge": challenge}
                 from urllib.parse import urlencode, urlunsplit, urlsplit as split

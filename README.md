@@ -79,13 +79,21 @@ The PEP's key must be its own. A JWK thumbprint equal to the `private_key_jwt` k
 
 The demo protects `GET /attribute-protected` and `/orders/<id>` (any other method on an order is `write`). No sign-in is 401. The decision's `http_status()` is the response status.
 
+## Thread safety
+
+- **One `RelyingParty` is shared by every request thread.** `authorize`, `complete`, `refresh`, `client_credentials`, `remember_session`, `forget_session`, `session`, `access_token_for`, `userinfo`, `decide` and `decide_session` may be called from any number of threads at once. A code is accepted once even when several threads present it together. `client_credentials` and the provider's JWKS are fetched once for concurrent callers (single-flight).
+- **A sign-out wins over a refresh.** `access_token_for` refreshes under the session's lock, and `forget_session` takes the same lock, so a session removed by a sign-out or a CAEP session-revoked event is never written back by a refresh that was in flight.
+- **One `SignalsReceiver` is shared too.** `track` and `untrack` may be called from request threads while the poll thread ends sessions; a track and an untrack of the same person are applied in one order, so the transmitter's subscription matches who is signed in.
+- **A replacement store must be thread-safe.** A custom `SessionTokenStore` or session index is called from request threads and the poll thread at once, and must make each of its methods atomic, as `MemorySessionTokenStore` and `MemorySessionIndex` do.
+- **A `login` dict belongs to its caller.** The stores keep copies.
+
 ## Tests
 
 ```bash
 docker build --target test .
 ```
 
-The suite runs in a container.
+The suite runs in a container. `tests/test_concurrency.py` is the concurrency suite: barrier-started threads over many rounds for several people signing in at once, one code presented by many threads, sign-out against refresh, single-flight fetches, the session index, Shared Signals, and the demo with several browsers.
 
 The tests build an in-process stub provider and a stub transmitter. They do not start iya-sts.
 

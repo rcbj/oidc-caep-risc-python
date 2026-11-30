@@ -70,13 +70,16 @@ class RelyingParty:
             key = load_signing_key(config["privateKeyPem"], config.get("privateKeyAlg") or "RS256")
         self._key = key
         self._jwks = None
+        self._jwks_lock = threading.Lock()
         self._algorithms = id_token_algorithms(
             metadata.get("id_token_signing_alg_values_supported") or [],
             config.get("idTokenSignedResponseAlg"),
             config.get("idTokenSigningAlgs"),
         )
         self._used_codes = {}
+        self._codes_lock = threading.Lock()
         self._client_credentials = None
+        self._client_credentials_lock = threading.Lock()
         self._use_par = _par_decision(config["par"], metadata)
         self._dpop = _dpop_key(config, metadata)
         self.sessions = session_store if session_store is not None else MemorySessionTokenStore()
@@ -311,16 +314,24 @@ class RelyingParty:
         return _login_from(merged, claims)
 
     def client_credentials(self, scope="ssf.manage"):
-        """Client Credentials grant. The token is cached until shortly before it expires."""
-        now = time.time()
+        """Client Credentials grant. The token is cached until shortly before it expires.
+
+        Single-flight: callers that find no cached token wait for one request
+        rather than each sending their own.
+        """
         cached = self._client_credentials
-        if cached and cached["scope"] == scope and cached["until"] > now:
-            return cached["token"]
-        tokens = self._token({"grant_type": "client_credentials", "scope": scope})
-        token = _credentials_from(tokens)
-        until = token["expires_at"] - 30 if token.get("expires_at") else now + 60
-        self._client_credentials = {"scope": scope, "token": token, "until": until}
-        return token
+        if cached and cached["scope"] == scope and cached["until"] > time.time():
+            return dict(cached["token"])
+        with self._client_credentials_lock:
+            now = time.time()
+            cached = self._client_credentials
+            if cached and cached["scope"] == scope and cached["until"] > now:
+                return dict(cached["token"])
+            tokens = self._token({"grant_type": "client_credentials", "scope": scope})
+            token = _credentials_from(tokens)
+            until = token["expires_at"] - 30 if token.get("expires_at") else now + 60
+            self._client_credentials = {"scope": scope, "token": token, "until": until}
+            return dict(token)
 
     def remember_session(self, session_id, login):
         """Keeps a completed sign-in's tokens under session_id in the session cache."""
@@ -332,7 +343,16 @@ class RelyingParty:
         return session_id
 
     def forget_session(self, session_id):
-        """Removes a session's tokens: on sign-out, or when a CAEP session-revoked ends it."""
+        """Removes a session's tokens: on sign-out, or when a CAEP session-revoked ends it.
+
+        It takes the session's lock, so a refresh in flight for the session
+        finishes first and the removal comes after its write-back: a
+        signed-out session is never brought back by a refresh.
+        """
+        with self._session_lock(session_id):
+            self._forget_held(session_id)
+
+    def _forget_held(self, session_id):
         self.sessions.delete(session_id)
         with self._session_locks_guard:
             self._session_locks.pop(session_id, None)
@@ -356,18 +376,22 @@ class RelyingParty:
             if expires_at is None or float(expires_at) - time.time() > SESSION_TOKEN_MIN_TTL_SEC:
                 return _token_view(login)
             if not login.get("refresh_token"):
-                self.forget_session(session_id)
+                self._forget_held(session_id)
                 raise OidcError("protocol", "the session's access token has expired and there is no refresh token")
             try:
                 refreshed = self.refresh(login["refresh_token"], previous=login)
             except OidcError as err:
-                self.forget_session(session_id)
+                self._forget_held(session_id)
                 raise OidcError(
                     "protocol",
                     f"the session's tokens could not be refreshed, and the session was removed: {err}",
                     cause=err,
                     oauth_error=err.oauth_error,
                 ) from err
+            # Written back only while the session is still there: a store
+            # another process shares may have dropped it during the refresh.
+            if self.sessions.get(session_id) is None:
+                raise OidcError("validation", "the session ended while its tokens were being refreshed")
             self.sessions.set(session_id, refreshed)
             return _token_view(refreshed)
 
@@ -473,15 +497,22 @@ class RelyingParty:
         except OidcError as err:
             if err.code != "signature":
                 raise
-            self._jwks = None
-            checks["jwks"] = self._keys(force=True)
+            checks["jwks"] = self._keys(stale=checks["jwks"])
             return validate_id_token(token, checks)
 
-    def _keys(self, force=False):
-        if not force and self._jwks is not None:
+    def _keys(self, stale=None):
+        """The provider's JWKS, fetched once and shared. With stale, the set a
+        signature failed against is replaced; callers that failed against the
+        same set wait for one fetch and share it (single-flight)."""
+        held = self._jwks
+        if held is not None and held is not stale:
+            return held
+        with self._jwks_lock:
+            held = self._jwks
+            if held is not None and held is not stale:
+                return held
+            self._jwks = fetch_jwks(self.metadata["jwks_uri"], self.tls())
             return self._jwks
-        self._jwks = fetch_jwks(self.metadata["jwks_uri"], self.tls())
-        return self._jwks
 
     def _token(self, body):
         parsed = self._form(self.metadata["token_endpoint"], body)
@@ -539,16 +570,19 @@ class RelyingParty:
         return doc
 
     def _remember_code(self, code):
-        """Refuses a code this process has already exchanged."""
-        now = time.time()
-        cutoff = now - 10 * 60
-        for digest, at in list(self._used_codes.items()):
-            if at < cutoff:
-                del self._used_codes[digest]
+        """Refuses a code this process has already exchanged. The sweep, the
+        check and the insert are one step under a lock, so of several threads
+        presenting one code exactly one goes on."""
         digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
-        if digest in self._used_codes:
-            raise OidcError("validation", "this authorization code was already used")
-        self._used_codes[digest] = now
+        with self._codes_lock:
+            now = time.time()
+            cutoff = now - 10 * 60
+            for seen, at in list(self._used_codes.items()):
+                if at < cutoff:
+                    del self._used_codes[seen]
+            if digest in self._used_codes:
+                raise OidcError("validation", "this authorization code was already used")
+            self._used_codes[digest] = now
 
 
 def _scheme(value):
