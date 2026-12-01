@@ -359,18 +359,18 @@ def status_dict(pep):
     raw = pep.status()
     if hasattr(raw, "model_dump"):
         raw = raw.model_dump()
-    elif not isinstance(raw, dict):
+    if not isinstance(raw, dict):
+        # vars() first. _public treats any object with a string .name as an
+        # enum, and Status.name is the PEP's name, so passing Status itself
+        # would drop every counter.
         try:
             import dataclasses
             if dataclasses.is_dataclass(raw):
                 raw = dataclasses.asdict(raw)
-        except Exception:
-            raw = None
-        if raw is None:
-            try:
+            else:
                 raw = {key: value for key, value in vars(raw).items() if not str(key).startswith("_")}
-            except TypeError:
-                raw = {"status": str(raw)}
+        except TypeError:
+            raw = {"status": str(raw)}
     return _public(raw)
 
 

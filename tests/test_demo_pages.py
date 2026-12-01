@@ -190,9 +190,11 @@ def test_protected_pages_follow_the_decision():
         status, policy = _open(port, "/?tab=pep", cookie=cookie)
         assert status == 200 and "<h2>Policy enforcement</h2>" in policy
         assert 'data-tab="pep"' in policy
-        assert "<th>decisions</th><td>3</td>" in policy
-        assert "<th>allowed</th><td>2</td>" in policy
-        assert "<th>refused</th><td>1</td>" in policy
+        assert "<th>Decisions</th><td>3</td>" in policy
+        assert "<th>Allowed</th><td>2</td>" in policy
+        assert "<th>Denied</th><td>1</td>" in policy
+        assert 'id="pep-decisions"' in policy and 'id="pep-cached-policy"' in policy
+        assert 'id="pep-the-pep"' in policy and 'id="pep-control-plane"' in policy
         assert "No policy enforcement point is configured." not in policy
         assert "assertionKey" not in policy
 

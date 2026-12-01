@@ -11,10 +11,8 @@ subject id the library sends is then preferred_username (claims.username
 would be both the id and an undeclared property). The PIP returns abc123
 only when the body contains that id wrapped as >preferred_username<.
 
-The policy panel and /live-status cannot show decisions, allowed, or
-refused. status_dict treats Status as a named value because Status.name is
-set, and returns that name, so the panel renders one status row. The
-counters are read from pep.status().
+The policy panel reports Decisions, Allowed, and Denied. Denied is the
+refused counter. /live-status pep is the full public status.
 """
 
 import json
@@ -400,13 +398,20 @@ def _require(status, body, want, parts):
         assert part in body, f"missing {part!r} in {body[:800]}"
 
 
-def _panel_omits_split(body):
+def _panel_counts(body, decisions, allowed, refused):
     assert "<h2>Policy enforcement</h2>" in body
     panel = body.split("<h2>Policy enforcement</h2>", 1)[1]
-    assert f"<th>status</th><td>{_PEP_NAME}</td>" in panel, panel[:800]
-    assert "<th>decisions</th>" not in panel
-    assert "<th>allowed</th>" not in panel
-    assert "<th>refused</th>" not in panel
+    for part in (
+        f"<th>Decisions</th><td>{decisions}</td>",
+        f"<th>Allowed</th><td>{allowed}</td>",
+        f"<th>Denied</th><td>{refused}</td>",
+        f"<th>Name</th><td>{_PEP_NAME}</td>",
+        'id="pep-decisions"',
+        'id="pep-cached-policy"',
+        'id="pep-the-pep"',
+        'id="pep-control-plane"',
+    ):
+        assert part in panel, part
 
 
 def _object_counts(party, decisions, allowed, refused):
@@ -415,11 +420,12 @@ def _object_counts(party, decisions, allowed, refused):
     assert got == (decisions, allowed, refused), (got, status.last_error)
 
 
-def _live_omits_split(port, cookie):
+def _live_counts(port, cookie, decisions, allowed, refused):
     status, body, _location = _exchange(port, "GET", "/live-status", cookie)
     assert status == 200, body[:400]
     reported = json.loads(body)["pep"]
-    assert reported == _PEP_NAME, body[:800]
+    assert reported["name"] == _PEP_NAME, body[:800]
+    assert (reported["decisions"], reported["allowed"], reported["refused"]) == (decisions, allowed, refused), reported
 
 
 def _events_ready(port, cookie, quiet):
@@ -435,7 +441,7 @@ def _events_ready(port, cookie, quiet):
 
 
 def test_demo_flow_matches_the_policy(tmp_path):
-    """The orders policy, driven through the demo. The panel cannot show the decision split."""
+    """The orders policy, driven through the demo. The panel shows the decision split."""
     pdp = _serve(_PDP)
     pdp_url = f"http://127.0.0.1:{pdp.server_address[1]}"
     key_path = _pep_key(tmp_path / "pep-key.pem")
@@ -531,9 +537,9 @@ def test_demo_flow_matches_the_policy(tmp_path):
             assert 'class="log-item"' not in events
             status, policy, _location = _exchange(port, "GET", "/?tab=pep", allowed)
             assert status == 200
-            _panel_omits_split(policy)
+            _panel_counts(policy, 0, 0, 0)
             _object_counts(party, 0, 0, 0)
-            _live_omits_split(port, allowed)
+            _live_counts(port, allowed, 0, 0, 0)
 
             status, _body, location = _exchange(port, "POST", "/signals/verify", allowed)
             assert status == 303 and location and "tab=events" in location, (status, location)
@@ -547,14 +553,14 @@ def test_demo_flow_matches_the_policy(tmp_path):
             status, body, _location = _exchange(port, "POST", "/orders/42", allowed)
             _require(status, body, 403, ["<h1>Not allowed</h1>"])
             status, policy, _location = _exchange(port, "GET", "/?tab=pep", allowed)
-            _panel_omits_split(policy)
+            _panel_counts(policy, 3, 2, 1)
             _object_counts(party, 3, 2, 1)
-            _live_omits_split(port, allowed)
+            _live_counts(port, allowed, 3, 2, 1)
 
             status, home, _location = _exchange(port, "GET", "/", denied)
             _require(status, home, 200, ["<h1>Signed in as oidc-demo-denied</h1>", ">Policy enforcement<"])
             status, policy, _location = _exchange(port, "GET", "/?tab=pep", denied)
-            _panel_omits_split(policy)
+            _panel_counts(policy, 3, 2, 1)
             _object_counts(party, 3, 2, 1)
             status, body, _location = _exchange(port, "GET", "/attribute-protected", denied)
             _require(status, body, 403, ["<h1>Not allowed</h1>"])
@@ -562,10 +568,10 @@ def test_demo_flow_matches_the_policy(tmp_path):
             _require(status, body, 200, ["<h1>Order 42</h1>", "The PEP permitted <code>read</code>."])
             status, body, _location = _exchange(port, "POST", "/orders/42", denied)
             _require(status, body, 403, ["<h1>Not allowed</h1>"])
-            _live_omits_split(port, denied)
+            _live_counts(port, denied, 6, 3, 3)
             _object_counts(party, 6, 3, 3)
             status, policy, _location = _exchange(port, "GET", "/?tab=pep", denied)
-            _panel_omits_split(policy)
+            _panel_counts(policy, 6, 3, 3)
         finally:
             server.shutdown()
     finally:

@@ -175,17 +175,178 @@ def _events_panel(events, state, verify):
     )
 
 
+def _pep_pick(status, *names):
+    for name in names:
+        if isinstance(status, dict) and name in status and status[name] is not None:
+            return status[name]
+    return None
+
+
+def _pep_text(value):
+    if value is None or value == "":
+        return "—"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and value == int(value):
+            return str(int(value))
+        return str(value)
+    if isinstance(value, str):
+        return value
+    return "—"
+
+
+def _pep_mode(status):
+    value = _pep_pick(status, "mode", "Mode")
+    if isinstance(value, dict):
+        value = value.get("value", value.get("name", ""))
+    text = str(value or "").lower()
+    if "." in text:
+        text = text.rsplit(".", 1)[-1]
+    return text
+
+
+def _pep_duration(value, ago):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "—"
+    seconds = max(0, int(value) // 1000)
+    if seconds == 0:
+        return "just now" if ago else "now"
+    if seconds < 120:
+        body = f"{seconds} s"
+    elif seconds < 7200:
+        body = f"{seconds // 60} min {seconds % 60} s"
+    else:
+        body = f"{seconds // 3600} h {(seconds % 3600) // 60} min"
+    return f"{body} ago" if ago else f"in {body}"
+
+
+def _pep_micros(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "—"
+    if value >= 1000:
+        return f"{value / 1000:.1f} ms"
+    return f"{int(value)} µs"
+
+
+def _pep_row(label, value):
+    return f"<tr><th>{_esc(label)}</th><td>{_esc(value)}</td></tr>"
+
+
+def _pep_pane(pane_id, title, rows):
+    body = "".join(_pep_row(label, value) for label, value in rows)
+    return (
+        f'<details class="card pane" id="{pane_id}" open><summary><h2>{_esc(title)}</h2></summary>'
+        f'<table class="facts">{body}</table></details>'
+    )
+
+
 def _policy_panel(status):
-    """The public fields /live-status already puts under pep. No PEP is still a tab."""
+    """The same PEP stats the Rust demos report. No PEP is still a tab."""
+    heading = "<h2>Policy enforcement</h2>"
     if status is None:
-        return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>"
+        return heading + "<p>No policy enforcement point is configured.</p>"
     if not isinstance(status, dict):
         status = {"status": status}
-    rows = "".join(
-        f"<tr><th>{_esc(key)}</th><td>{_esc(_fact_text(value))}</td></tr>"
-        for key, value in status.items()
+    local = _pep_mode(status) == "local"
+    decisions = _pep_pick(status, "decisions", "Decisions")
+    if isinstance(decisions, dict):
+        total = decisions.get("total")
+        allowed = _pep_pick(status, "allowed", "Allowed")
+        if allowed is None:
+            allowed = decisions.get("allowed")
+        refused = _pep_pick(status, "refused", "Refused")
+        if refused is None:
+            refused = decisions.get("denied")
+    else:
+        total = decisions
+        allowed = _pep_pick(status, "allowed", "Allowed")
+        refused = _pep_pick(status, "refused", "Refused")
+        if refused is None:
+            refused = _pep_pick(status, "denied", "Denied")
+    decision_rows = [
+        ("Decisions", _pep_text(total)),
+        ("Allowed", _pep_text(allowed)),
+        ("Denied", _pep_text(refused)),
+        ("Unavailable (no decision; refused)", _pep_text(_pep_pick(status, "unavailable", "Unavailable"))),
+        ("Stopped by an obligation", _pep_text(_pep_pick(status, "undischargeable", "Undischargeable"))),
+        ("Mean time per decision", _pep_micros(_pep_pick(status, "meanDecisionMicros", "mean_decision_micros", "MeanDecisionMicros"))),
+        ("Slowest decision", _pep_micros(_pep_pick(status, "maxDecisionMicros", "max_decision_micros", "MaxDecisionMicros"))),
+    ]
+    if not local:
+        entries = _pep_text(_pep_pick(status, "permitCacheEntries", "permit_cache_entries", "PermitCacheEntries"))
+        hits = _pep_text(_pep_pick(status, "permitCacheHits", "permit_cache_hits", "PermitCacheHits"))
+        decision_rows.append(("Permit cache", f"{entries} held, {hits} answered from it"))
+
+    def since(*names):
+        return _pep_duration(_pep_pick(status, *names), True)
+
+    def until(*names):
+        return _pep_duration(_pep_pick(status, *names), False)
+
+    policy_rows = [
+        ("Policies held", _pep_text(_pep_pick(status, "policyCount", "policy_count", "PolicyCount")) if local else "— (central mode: iya-sts decides)"),
+        ("Last policy update", since("sincePolicyUpdateMs", "sincePolicyUpdate", "since_policy_update", "SincePolicyUpdate")),
+        ("Last pull (changed or not)", since("sinceLastPullMs", "sinceLastPull", "since_last_pull", "SinceLastPull")),
+        ("Next scheduled pull", until("untilNextPullMs", "untilNextPull", "until_next_pull", "UntilNextPull")),
+        ("Pulls", "{} ({} brought changes, {} failed)".format(
+            _pep_text(_pep_pick(status, "pulls", "Pulls")),
+            _pep_text(_pep_pick(status, "pullsChanged", "pulls_changed", "PullsChanged")),
+            _pep_text(_pep_pick(status, "pullFailures", "pull_failures", "PullFailures")),
+        )),
+        ("Policy-change events", "{} acted on, {} for another PEP; last {}".format(
+            _pep_text(_pep_pick(status, "eventsReceived", "events_received", "EventsReceived")),
+            _pep_text(_pep_pick(status, "eventsIgnored", "events_ignored", "EventsIgnored")),
+            since("sinceLastEventMs", "sinceLastEvent", "since_last_event", "SinceLastEvent"),
+        )),
+        ("Catalogue claims sent", _pep_text(_pep_pick(status, "catalogueSubjectProperties", "catalogue_subject_properties", "CatalogueSubjectProperties"))),
+    ]
+    if local:
+        policy_rows.append(("Policy set version", _pep_text(_pep_pick(status, "syncToken", "sync_token", "SyncToken"))))
+    policy_rows.append(("Catalogue version", _pep_text(_pep_pick(status, "catalogueToken", "catalogue_token", "CatalogueToken"))))
+    up = until("uptimeMs", "uptime", "Uptime")
+    if up.startswith("in "):
+        up = up[3:]
+    pep_rows = [
+        ("Name", _pep_text(_pep_pick(status, "name", "Name"))),
+        ("Mode", _pep_text(_pep_mode(status) or None)),
+        ("Application", _pep_text(_pep_pick(status, "application", "Application"))),
+        ("iya-sts", _pep_text(_pep_pick(status, "pdpUrl", "pdp_url", "PDPURL"))),
+        ("Registered", _pep_text(_pep_pick(status, "registered", "Registered"))),
+        ("Running", "{} (up {})".format(_pep_text(_pep_pick(status, "running", "Running")), up)),
+        ("Policy-change events on the stream", _pep_text(_pep_pick(status, "eventStream", "event_stream", "EventStream"))),
+        ("Protocol version", _pep_text(_pep_pick(status, "protocolVersion", "protocol_version", "ProtocolVersion"))),
+        ("Key thumbprint", _pep_text(_pep_pick(status, "keyThumbprint", "key_thumbprint", "KeyThumbprint"))),
+    ]
+    control_rows = [
+        ("Heartbeats", "{} ({} failed)".format(
+            _pep_text(_pep_pick(status, "heartbeats", "Heartbeats")),
+            _pep_text(_pep_pick(status, "heartbeatFailures", "heartbeat_failures", "HeartbeatFailures")),
+        )),
+        ("Last heartbeat", since("sinceLastHeartbeatMs", "sinceLastHeartbeat", "since_last_heartbeat", "SinceLastHeartbeat")),
+        ("Next heartbeat", until("untilNextHeartbeatMs", "untilNextHeartbeat", "until_next_heartbeat", "UntilNextHeartbeat")),
+        ("Registrations", _pep_text(_pep_pick(status, "registrations", "Registrations"))),
+        ("Decision records", "{} queued, {} sent, {} dropped".format(
+            _pep_text(_pep_pick(status, "recordsQueued", "records_queued", "RecordsQueued")),
+            _pep_text(_pep_pick(status, "recordsShipped", "records_shipped", "RecordsShipped")),
+            _pep_text(_pep_pick(status, "recordsDropped", "records_dropped", "RecordsDropped")),
+        )),
+    ]
+    problems = _pep_pick(status, "lastError", "last_error", "LastError", "problems")
+    problem = ""
+    if isinstance(problems, str) and problems:
+        problem = (
+            '<details class="card pane" id="pep-problems" open><summary><h2>Problems</h2></summary>'
+            f'<p class="problem">{_esc(problems)}</p></details>'
+        )
+    return (
+        heading
+        + problem
+        + _pep_pane("pep-decisions", "Decisions", decision_rows)
+        + _pep_pane("pep-cached-policy", "Cached policy", policy_rows)
+        + _pep_pane("pep-the-pep", "The PEP", pep_rows)
+        + _pep_pane("pep-control-plane", "Control plane", control_rows)
     )
-    return f'<h2>Policy enforcement</h2><table class="facts">{rows}</table>'
 
 
 def _asked_tab(path):
