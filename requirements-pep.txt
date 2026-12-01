@@ -4,4 +4,4 @@
 # commit, never a branch. iya-pep is not on PyPI, and PyPI refuses a package
 # whose metadata names a git URL, so the extra names the package and this file
 # names the commit:  pip install "oidc-caep-risc[pep]" -r requirements-pep.txt
-iya-pep @ git+https://github.com/rcbj/iya-pep-python.git@335ab342ed77480e507de8ea0e01266fbf988d2c
+iya-pep @ git+https://github.com/rcbj/iya-pep-python.git@6256650358ef3dd99c77e4ed3e7e2bffea0578f4
