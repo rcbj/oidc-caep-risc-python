@@ -20,7 +20,7 @@ from oidc_caep_risc import DEFAULT_SCOPES, OidcError, RelyingParty, hash_claim, 
 from oidc_caep_risc.b64 import b64url_encode
 from oidc_caep_risc.keys import verify_signature
 
-CLIENT = "oidc-caep-risc-demo"
+CLIENT = "oidc-caep-risc-python-demo"
 SECRET = "test-secret"
 SCOPES = "openid profile email offline_access ssf.read ssf.manage"
 
