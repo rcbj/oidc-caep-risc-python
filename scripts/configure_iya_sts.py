@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from oidc_caep_risc.backchannel import send  # noqa: E402
 from trust_chain import save_trust_chain, trust_path  # noqa: E402
 
-APP_NAME = "oidc-caep-risc demo"
+APP_NAME = "oidc-caep-risc-python demo"
 SSF_ROLES = (
     {"scope": "ssf.read", "role": "SSF_READ", "group": "ssf-read"},
     {"scope": "ssf.manage", "role": "SSF_MANAGE", "group": "ssf-manage"},
