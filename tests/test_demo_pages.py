@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import types
+from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -53,6 +54,9 @@ class _Pep:
         return {
             "mode": "local",
             "registered": True,
+            "decisions": 3,
+            "allowed": 2,
+            "refused": 1,
             "assertionKey": "-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----\n",
         }
 
@@ -162,11 +166,60 @@ def test_protected_pages_follow_the_decision():
         status, body = _open(port, "/attribute-protected", cookie=cookie)
         assert status == 403 and "<h1>Not allowed</h1>" in body
 
+        demo.EVENTS.clear()
         status, home = _open(port, "/", cookie=cookie)
         assert "<h1>Signed in as oidc-demo-user</h1>" in home
         assert 'class="acct-menu"' in home
         assert "/login?prompt=login" in home
         assert "form" in home and "/logout" in home
+        assert 'role="tablist"' in home
+        assert 'href="/?tab=identity"' in home and 'aria-selected="true"' in home
+        assert 'href="/?tab=events"' in home
+        assert 'href="/?tab=pep"' in home
+        assert ">Identity</a>" in home
+        assert "CAEP &amp; RISC events" in home
+        assert ">Policy enforcement</a>" in home
+        assert 'id="signal-count"' in home
+        assert 'role="tabpanel"' in home and 'data-tab="identity"' in home
+        assert "opaque-sub" in home and "urn:example:mfa" in home
+        status, events = _open(port, "/?tab=events", cookie=cookie)
+        assert status == 200 and 'data-tab="events"' in events
+        assert "Request verification event" in events
+        assert "No CAEP or RISC event yet." in events
+        assert "verification event requested" not in events
+        status, policy = _open(port, "/?tab=pep", cookie=cookie)
+        assert status == 200 and "<h2>Policy enforcement</h2>" in policy
+        assert 'data-tab="pep"' in policy
+        assert "<th>decisions</th><td>3</td>" in policy
+        assert "<th>allowed</th><td>2</td>" in policy
+        assert "<th>refused</th><td>1</td>" in policy
+        assert "No policy enforcement point is configured." not in policy
+        assert "assertionKey" not in policy
+
+        class _Receiver:
+            def verify(self, state=None):
+                self.state = state
+
+        receiver = _Receiver()
+        demo.RECEIVER["obj"] = receiver
+        conn = HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/signals/verify", headers={"cookie": cookie})
+        posted = conn.getresponse()
+        posted.read()
+        assert posted.status == 303
+        assert posted.getheader("location") == "/?tab=events&verify=sent"
+        assert isinstance(receiver.state, str) and receiver.state
+        conn.request("GET", "/?tab=events&verify=sent", headers={"cookie": cookie})
+        noticed = conn.getresponse().read().decode()
+        assert "A verification event was requested; it appears below when the transmitter sends it." in noticed
+        assert "verification event requested" not in noticed
+        demo.EVENTS.append({"type": "https://schemas.openid.net/secevent/ssf/event-type/verification", "jti": "j1"})
+        conn.request("GET", "/?tab=events", headers={"cookie": cookie})
+        logged = conn.getresponse().read().decode()
+        assert 'class="log-item"' in logged
+        assert "about the stream" in logged
+        conn.close()
+
         status, raw = _open(port, "/live-status", cookie=cookie)
         reported = json.loads(raw)
         assert status == 200
@@ -175,12 +228,17 @@ def test_protected_pages_follow_the_decision():
         assert reported["sub"] == "opaque-sub"
         assert reported["acr"] == "urn:example:mfa"
         assert reported["pep"]["mode"] == "local"
+        assert reported["pep"]["decisions"] == 3
+        assert reported["pep"]["allowed"] == 2
+        assert reported["pep"]["refused"] == 1
         assert "assertionKey" not in reported["pep"]
         assert "receiver" in reported and "events" in reported
     finally:
         server.shutdown()
         demo.Demo.rp = None
         demo.SESSIONS.clear()
+        demo.EVENTS.clear()
+        demo.RECEIVER["obj"] = None
         if saved is None:
             sys.modules.pop("iya_pep", None)
         else:

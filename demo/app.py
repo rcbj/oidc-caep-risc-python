@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: MIT
 """Demo: a server-rendered confidential OpenID Connect client.
 
-GET /healthz, GET /, GET /login, GET /callback, POST /logout.
+GET /healthz, GET /, GET /login, GET /callback, POST /logout, POST /signals/verify.
 GET /attribute-protected and /orders/<id> are decided by the embedded PEP.
 GET /live-status is JSON: whether this process is signed in, the username from
 UserInfo, sub, acr, and the Shared Signals events it has accepted.
+The signed-in home has Identity, CAEP and RISC events, and Policy enforcement tabs.
 """
 
 import argparse
@@ -108,6 +109,93 @@ def _page(title, body, account=None):
 """
 
 
+def _fact_text(value):
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and value.is_integer():
+            return str(int(value))
+        return str(value)
+    return json.dumps(value, default=str, separators=(",", ":"))
+
+
+def _tabs(active, count):
+    def tab(name, label):
+        current = ' aria-current="page"' if name == active else ""
+        selected = "true" if name == active else "false"
+        return f'<a class="page-tab" role="tab" href="/?tab={name}" aria-selected="{selected}"{current}>{label}</a>'
+
+    shown = f'<span class="count" id="signal-count">{count or ""}</span>'
+    return (
+        '<nav class="page-tabs" role="tablist" aria-label="Sections">'
+        + tab("identity", "Identity")
+        + tab("events", "CAEP &amp; RISC events " + shown)
+        + tab("pep", "Policy enforcement")
+        + "</nav>"
+    )
+
+
+def _panel(tab, content):
+    return f'<div role="tabpanel" id="panel" data-tab="{tab}">{content}</div>'
+
+
+def _events_panel(events, state, verify):
+    if verify == "sent":
+        notice = '<p class="notice">A verification event was requested; it appears below when the transmitter sends it.</p>'
+    elif verify in ("refused", "failed"):
+        notice = '<p class="problem">The transmitter refused the verification request.</p>'
+    else:
+        notice = ""
+    items = []
+    for event in reversed(list(events)):
+        event_type = event.get("type") if isinstance(event, dict) else ""
+        jti = event.get("jti") if isinstance(event, dict) else None
+        text = "" if event_type is None else str(event_type)
+        if "verification" in text.lower():
+            jti_row = f"<p><small>jti {_esc(jti)}</small></p>" if jti else ""
+            outcome = "about the stream: the verification this session asked for"
+            items.append(
+                f'<li class="log-item"><div class="log-top"><strong>{_esc(text)}</strong></div>'
+                f'<p class="log-outcome">{_esc(outcome)}</p>{jti_row}</li>'
+            )
+        else:
+            items.append(f"<li><p>{_esc(text)}</p></li>")
+    log = f'<ol class="log" id="log">{"".join(items)}</ol>'
+    empty = "" if items else '<p class="empty" id="log-empty">No CAEP or RISC event yet.</p>'
+    return (
+        f'<section class="card"><h2>Shared Signals stream</h2>{notice}'
+        f"<p><small>Shared Signals: {_esc(state)}</small></p>"
+        '<form method="post" action="/signals/verify" class="inline" id="verify-form">'
+        '<button type="submit">Request verification event</button></form></section>'
+        f'<section class="card"><h2>Event log</h2>{log}{empty}</section>'
+    )
+
+
+def _policy_panel(status):
+    """The public fields /live-status already puts under pep. No PEP is still a tab."""
+    if status is None:
+        return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>"
+    if not isinstance(status, dict):
+        status = {"status": status}
+    rows = "".join(
+        f"<tr><th>{_esc(key)}</th><td>{_esc(_fact_text(value))}</td></tr>"
+        for key, value in status.items()
+    )
+    return f'<h2>Policy enforcement</h2><table class="facts">{rows}</table>'
+
+
+def _asked_tab(path):
+    query = parse_qs(urlsplit(path).query)
+    asked = (query.get("tab") or [""])[0]
+    tab = asked if asked in ("events", "pep") else "identity"
+    verify = (query.get("verify") or [""])[0]
+    return tab, verify
+
+
 class Demo(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     secure_cookies = True
@@ -204,6 +292,8 @@ class Demo(BaseHTTPRequestHandler):
                 return self._callback()
             if path == "/logout" and method == "POST":
                 return self._logout()
+            if path == "/signals/verify" and method == "POST":
+                return self._verify()
             if path == "/attribute-protected":
                 return self._decide_page("read", "attribute-protected", "attr1", False, None)
             if path.startswith("/orders/"):
@@ -254,7 +344,24 @@ class Demo(BaseHTTPRequestHandler):
                     ("Access token", f"{token.get('token_type')}-bound" if str(token.get("token_type")).lower() == "dpop" else token.get("token_type")),
                 ) if value
             )
-            body = f"<h1>Signed in as {_esc(who)}</h1><table class=\"facts\">{rows}</table><p><small>The access token and the refresh token stay in this process, in the relying party's session token cache. This page does not show them.</small></p><p><small>Shared Signals: {_esc(RECEIVER['state'])}</small></p>"
+            identity = (
+                f'<table class="facts">{rows}</table>'
+                "<p><small>The access token and the refresh token stay in this process, in the relying party's session token cache. This page does not show them.</small></p>"
+                f"<p><small>Shared Signals: {_esc(RECEIVER['state'])}</small></p>"
+            )
+            tab, verify = _asked_tab(self.path)
+            events = list(EVENTS)
+            if tab == "events":
+                content = _events_panel(events, RECEIVER["state"], verify)
+            elif tab == "pep":
+                pep = _pep(rp)
+                reported = None if pep is None else status_dict(pep)
+                if pep is not None and reported is None:
+                    reported = {}
+                content = _policy_panel(reported)
+            else:
+                content = identity
+            body = f"<h1>Signed in as {_esc(who)}</h1>{_tabs(tab, len(events))}{_panel(tab, content)}"
             return self._send(200, _page("Signed in", body, account=who))
         issuer = ""
         if rp:
@@ -262,6 +369,24 @@ class Demo(BaseHTTPRequestHandler):
         problem_html = f"<p class=\"problem\">{_esc(problem)}</p>" if problem else ""
         body = f"<h1>Sign in with OpenID Connect</h1>{problem_html}<p>This application is a confidential client{issuer}. It sends the browser to the authorization endpoint (Authorization Code, PKCE S256) and takes the tokens on the back channel.</p><p class=\"buttons\"><a class=\"button primary\" href=\"/login\">Sign in with OpenID Connect</a></p>"
         return self._send(200, _page("Sign in", body))
+
+    def _verify(self):
+        """POST /signals/verify. Calls SignalsReceiver.verify, then returns to the events tab."""
+        _sid, session = self._session()
+        if not session:
+            return self._redirect(303, "/")
+        outcome = "refused"
+        receiver = RECEIVER.get("obj")
+        if receiver is not None:
+            try:
+                receiver.verify(secrets.token_urlsafe(12))
+                outcome = "sent"
+            except Exception as err:
+                print(f"ssf: verification request refused: {err}", file=sys.stderr)
+        if "application/json" in (self.headers.get("accept") or ""):
+            status = 202 if outcome == "sent" else 502
+            return self._send(status, json.dumps({"outcome": outcome}), "application/json")
+        return self._redirect(303, f"/?tab=events&verify={outcome}")
 
     def _live_status(self):
         try:
