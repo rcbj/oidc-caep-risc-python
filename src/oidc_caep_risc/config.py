@@ -177,6 +177,11 @@ def apply_defaults(doc):
     out["redirectUri"] = check_redirect(doc.get("redirectUri"), "redirectUri")
     if doc.get("postLogoutRedirectUri"):
         out["postLogoutRedirectUri"] = check_redirect(doc["postLogoutRedirectUri"], "postLogoutRedirectUri")
+    ssf = out.get("ssf")
+    if isinstance(ssf, dict) and ssf.get("addSubjects") is not None and not isinstance(ssf.get("addSubjects"), bool):
+        raise OidcError("config", "ssf.addSubjects must be true or false")
+    if "pep" in doc and doc.get("pep") is not None and not isinstance(doc.get("pep"), dict):
+        raise OidcError("config", "pep must be an object")
     return out
 
 
@@ -251,6 +256,10 @@ def resolve_config(raw, base_dir):
     post_logout = str(post_raw or "").strip()
     ssf = None
     ssf_doc = doc.get("ssf") if isinstance(doc.get("ssf"), dict) else None
+    if ssf_doc is not None and ssf_doc.get("addSubjects") is not None and not isinstance(ssf_doc.get("addSubjects"), bool):
+        raise OidcError("config", "ssf.addSubjects must be true or false")
+    if "pep" in doc and doc.get("pep") is not None and not isinstance(doc.get("pep"), dict):
+        raise OidcError("config", "pep must be an object")
     if signals and ssf_doc and ssf_doc.get("transmitter"):
         transmitter = str(ssf_doc["transmitter"]).rstrip("/")
         if not transmitter.startswith("http://") and not transmitter.startswith("https://"):
@@ -258,6 +267,8 @@ def resolve_config(raw, base_dir):
         ssf = {"transmitter": transmitter}
         if ssf_doc.get("pollIntervalMs"):
             ssf["pollIntervalMs"] = ssf_doc["pollIntervalMs"]
+        if isinstance(ssf_doc.get("addSubjects"), bool):
+            ssf["addSubjects"] = ssf_doc["addSubjects"]
 
     out = ResolvedConfig()
     if issuer:
@@ -292,6 +303,8 @@ def resolve_config(raw, base_dir):
         out["signals"] = False
     if ssf:
         out["ssf"] = ssf
+    if isinstance(doc.get("pep"), dict):
+        out["pep"] = doc["pep"]
     return apply_defaults(out)
 
 
