@@ -30,7 +30,7 @@ GRANTS = ("authorization_code", "refresh_token", "client_credentials")
 MULTIPLE_ACCOUNTS = {"key": "authn.multipleAccounts", "value": True}
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 PEP_MODES = ("central", "local")
-PEP_NAME = "pep-oidc-demo"
+PEP_NAME = "pep-oidc-caep-risc-python-demo"
 PEP_KEY = "generated/pep-key.pem"
 PEP_KEY_IN_SECTION = "demo/generated/pep-key.pem"
 PEP_GROUP = "remote-peps"
@@ -107,7 +107,7 @@ def usage():
                   and a pep section written into the configuration. Run it again to switch
                   modes: an existing key and account are kept, and the script's own policy
                   is written again; any other policy is left alone.
-  --pep-name      The PEP's service account (default: pep-oidc-demo).
+  --pep-name      The PEP's service account (default: pep-oidc-caep-risc-python-demo).
   --dry-run       Print what would be done, and send nothing. Does not write a secret or a key.
 
 The management API secret is ADMIN_API_CLIENT_SECRET or STS_ADMIN_API_CLIENT_SECRET."""

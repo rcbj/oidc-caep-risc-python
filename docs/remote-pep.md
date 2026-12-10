@@ -163,7 +163,7 @@ The client secret (or the `private_key_jwt` key) and the DPoP key belong to the 
 
 ### The embedded PEP's credentials
 
-The PEP's service account (`pep-oidc-demo` in the demo, or `--pep-name`) has no password and is a member of `remote-peps`. Its key is `pep.assertionKey`, an EC P-256 PEM at `demo/generated/pep-key.pem` (mode 0600). The install script makes it with `openssl` and never prints it. `.dockerignore` keeps it out of the image. Only the certificate request (`CN` the account's name) is sent to `issue-pep-credential`, with `application` equal to the client id.
+The PEP's service account (`pep-oidc-caep-risc-python-demo` in the demo, or `--pep-name`) has no password and is a member of `remote-peps`. Its key is `pep.assertionKey`, an EC P-256 PEM at `demo/generated/pep-key.pem` (mode 0600). The install script makes it with `openssl` and never prints it. `.dockerignore` keeps it out of the image. Only the certificate request (`CN` the account's name) is sent to `issue-pep-credential`, with `application` equal to the client id.
 
 iya-pep signs an assertion with that key and uses the resulting DPoP-bound tokens for registration, heartbeat, the catalogue, the policy pull, the PIP, audit, and (in `central`) evaluation. The library compares thumbprints and refuses a key it shares with the application.
 
@@ -211,7 +211,7 @@ The home page, once signed in, says `Signed in as <username>` using UserInfo's `
 ADMIN_API_CLIENT_SECRET=... python3 scripts/configure_iya_sts.py --idp https://localhost:8443 --pep central
 ```
 
-A bare `--pep` is `local`. The script creates `pep-oidc-demo` (or `--pep-name`) in `remote-peps`, makes `demo/generated/pep-key.pem` (0600, never printed), certifies it, adds the catalogue row `subject.acr` → `urn:example:acr`, gives the application its own policy, and writes the `pep` section (`assertionKey` is `demo/generated/pep-key.pem`). `--dry-run` prints the plan and does not make a key. With a test user it sets `attr1=abc123`. A 403 that says security administrator is not fatal.
+A bare `--pep` is `local`. The script creates `pep-oidc-caep-risc-python-demo` (or `--pep-name`) in `remote-peps`, makes `demo/generated/pep-key.pem` (0600, never printed), certifies it, adds the catalogue row `subject.acr` → `urn:example:acr`, gives the application its own policy, and writes the `pep` section (`assertionKey` is `demo/generated/pep-key.pem`). `--dry-run` prints the plan and does not make a key. With a test user it sets `attr1=abc123`. A 403 that says security administrator is not fatal.
 
 `python3 scripts/live_iya_sts.py --pep` (or `LIVE_PEP=1`) runs that install with `--pep central`, writes `demo/oidc.pep-local.json` with `mode` local, creates `oidc-demo-denied` with `attr1=not-abc123`, and checks both modes: the allowed user gets 200 on both pages, the denied user gets 403 on the attribute page and 200 on `GET /orders/42`, and `POST /orders/42` is 403. It requires `username` from UserInfo, different from `sub`, and a non-empty `acr`. It then replaces the policy so read is denied and requires the GET to turn 403 within 30 seconds because `pep-policies-changed` arrived (`via` is `event`; the fallback poll stays 300 seconds). Ports default to 18544 and 18644 and are never 3000, 8081, or 18481–18495.
 

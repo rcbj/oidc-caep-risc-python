@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 # SPDX-License-Identifier: MIT
 # The optional embedded PEP (the pep extra), pinned to one iya-pep-python
-# commit, never a branch. iya-pep is not on PyPI, and PyPI refuses a package
-# whose metadata names a git URL, so the extra names the package and this file
-# names the commit:  pip install "oidc-caep-risc[pep]" -r requirements-pep.txt
+# commit, never a branch. iya-pep 0.1.0 is on PyPI, but this file still names
+# the commit; moving it to that version is owed. PyPI refuses a package whose
+# metadata names a git URL, so the extra names the package and this file names
+# the commit:  pip install "oidc-caep-risc[pep]" -r requirements-pep.txt
 iya-pep @ git+https://github.com/rcbj/iya-pep-python.git@6256650358ef3dd99c77e4ed3e7e2bffea0578f4

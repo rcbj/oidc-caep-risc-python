@@ -475,20 +475,23 @@ def test_configure_pep_flags_and_the_section_writer():
     assert install.parse_args(["--pep"])["pep"] == "local"
     assert install.parse_args(["--pep", "central", "--dry-run"])["pep"] == "central"
     assert install.parse_args(["--dry-run", "--pep"])["dryRun"] is True
+    # Each language's demo has its own PEP account: a shared one is re-bound by whichever installs last.
+    assert install.PEP_NAME == "pep-oidc-caep-risc-python-demo"
+    assert install.parse_args([])["pepName"] == install.PEP_NAME
     text = install.orders_policy()
     assert "urn:example:acr" in text
     assert 'attr1 == "abc123"' in text
     assert "deny" in text
-    plan = install.pep_plan({"clientId": "my-app"}, "https://idp.example", "pep-oidc-demo", "local")
-    assert any("pep-oidc-demo" in line and "local" in line for line in plan)
+    plan = install.pep_plan({"clientId": "my-app"}, "https://idp.example", "pep-oidc-caep-risc-python-demo", "local")
+    assert any("pep-oidc-caep-risc-python-demo" in line and "local" in line for line in plan)
     import tempfile
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "oidc.json"
         path.write_text(json.dumps({"clientId": "my-app", "pep": {"heartbeatIntervalMs": 1000}}) + "\n", encoding="utf-8")
-        install.write_pep_section(path, "pep-oidc-demo", "central")
+        install.write_pep_section(path, "pep-oidc-caep-risc-python-demo", "central")
         written = json.loads(path.read_text(encoding="utf-8"))
         assert written["pep"]["mode"] == "central"
-        assert written["pep"]["name"] == "pep-oidc-demo"
+        assert written["pep"]["name"] == "pep-oidc-caep-risc-python-demo"
         assert written["pep"]["assertionKey"] == install.PEP_KEY_IN_SECTION
         assert written["pep"]["heartbeatIntervalMs"] == 1000
         assert written["clientId"] == "my-app"
