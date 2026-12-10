@@ -55,7 +55,7 @@ The same settings and defaults are in all seven `oidc-caep-risc` libraries; READ
 docker build --target test .
 ```
 
-The `test` stage runs `pip install -r requirements-pep.txt ".[dev,pep]"` (the pinned commit; a failed install fails the build), then pytest, in `python:3.11-slim`. GitHub Actions uses that image on every push. Do not run pytest on the host. The demo image does not run the suite.
+The `test` stage runs `pip install -r requirements-pep.txt ".[dev,pep]"` (the pinned commit; a failed install fails the build), then pytest, in `python:3.15-slim`. GitHub Actions uses that image on every push. Do not run pytest on the host. The demo image does not run the suite.
 
 `python3 scripts/live_iya_sts.py` starts iya-sts from the latest main branch in memory mode, runs the install script in a scratch copy of this checkout (it writes the `tlsCa` chain), then builds the demo image (which carries the chain), starts it with `TLS_CA_REFRESH=0` and no CA mount, signs in, and checks two Shared Signals events on `GET /live-status`. The nightly workflow runs both halves. It does not bind port 3000 or 8081.
 
