@@ -119,7 +119,7 @@ The PEP is a separate client. [docs/remote-pep.md](docs/remote-pep.md) has the d
 
 | Credential | Where it lives | Used for |
 |---|---|---|
-| Service account | `pep-oidc-demo` (`--pep-name`), no password, member of `remote-peps` | The PEP's identity at iya-sts |
+| Service account | `pep-oidc-caep-risc-python-demo` (`--pep-name`), no password, member of `remote-peps` | The PEP's identity at iya-sts |
 | The PEP's key | `pep.assertionKey` → `generated/pep-key.pem` (0600), made by the install script with `openssl`, never printed, never in the image | The PEP's assertion and its DPoP proofs |
 
 The library refuses a PEP key whose JWK thumbprint equals the application's `private_key_jwt` key (from `privateKeyPem` or passed as `key=`) or its DPoP key, and refuses a configuration where either thumbprint cannot be computed.
