@@ -9,8 +9,8 @@ iya-sts it provisions what tests/authzen_cases.json describes, through
 application (one central and one local, each with its own P-256 key), the
 catalogue and the policies.
 
-The comparison then runs in the demo image (which installs iya-pep from the
-develop branch), not with Cargo. Every case goes through RelyingParty.decide.
+The comparison then runs in the demo image (which installs the iya-pep release
+requirements-pep.txt pins), not with Cargo. Every case goes through RelyingParty.decide.
 A divergence, or an answer other than the table's, fails. The image prints
 one line `AUTHZEN-RESULT <json>`; this script prints that JSON last.
 LIVE_STS_PORT defaults to 18526. 3000, 8081 and 18481 through 18495 are

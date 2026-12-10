@@ -87,7 +87,7 @@ If the application restricts its streams with `ssfAllowedEvents`, add `urn:iya:s
 pip install "oidc-caep-risc[pep]" -r requirements-pep.txt
 ```
 
-The package is optional, the `pep` extra, as Rust's `pep` feature is. `requirements-pep.txt` pins `iya-pep` to one iya-pep-python commit (`git+https://github.com/rcbj/iya-pep-python.git@<sha>`), never a branch. The extra names the package without the URL because PyPI refuses a package whose metadata names one, and `iya-pep` is not on PyPI. The Docker `test` and demo stages install the extra from that pin, and a failed install fails the build. Without the package the library works, and a `pep` section is refused at load: `pep is configured, and the iya-pep package is not installed: install the optional iya-pep package: pip install "oidc-caep-risc[pep]" -r requirements-pep.txt ...`.
+The package is optional, the `pep` extra, as Rust's `pep` feature is. `iya-pep` is on PyPI. The extra names the lowest release that works (`iya-pep>=0.1.0`), and `requirements-pep.txt` pins the release this library is tested with (`iya-pep==0.1.0`), by version, never a git commit or a branch. The Docker `test` and demo stages install the extra from that pin, and a failed install fails the build. Without the package the library works, and a `pep` section is refused at load: `pep is configured, and the iya-pep package is not installed: install the optional iya-pep package: pip install "oidc-caep-risc[pep]" -r requirements-pep.txt ...`.
 
 JSON members are camelCase and are the same names `PepConfig.from_json` reads.
 

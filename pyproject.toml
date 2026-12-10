@@ -13,9 +13,9 @@ dependencies = ["cryptography"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
-# The embedded iya-sts PEP, optional as Rust's pep feature is. The exact
-# commit is pinned in requirements-pep.txt: PyPI refuses a git URL here.
-pep = ["iya-pep"]
+# The embedded iya-sts PEP, optional as Rust's pep feature is: the lowest
+# iya-pep release that works. requirements-pep.txt pins the tested one.
+pep = ["iya-pep>=0.1.0"]
 
 [project.scripts]
 oidc-caep-risc = "oidc_caep_risc.cli:main"

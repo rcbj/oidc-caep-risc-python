@@ -10,11 +10,11 @@ COPY tests tests
 COPY scripts scripts
 COPY demo/oidc.json demo/oidc.json
 COPY demo demo
-# iya-pep is the optional pep extra, pinned to one iya-pep-python commit in
-# requirements-pep.txt (never a branch). git is how pip fetches that pin. An
-# install that fails fails the build: the PEP tests need the package, and a
+# iya-pep is the optional pep extra, installed from PyPI at the one version
+# requirements-pep.txt pins (never a git commit or a branch). An install
+# that fails fails the build: the PEP tests need the package, and a
 # suite that skips them is not a pass.
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && pip install --no-cache-dir -r requirements-pep.txt ".[dev,pep]" \
  && pytest
@@ -24,9 +24,8 @@ WORKDIR /app
 COPY pyproject.toml README.md LICENSE VERSION requirements-pep.txt ./
 COPY src src
 # The same pin as the test stage, and the same rule: an install that fails
-# fails the build. git fetches that pin; openssl is what --pep uses to make
-# the PEP key.
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates openssl \
+# fails the build. openssl is what --pep uses to make the PEP key.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates openssl \
  && rm -rf /var/lib/apt/lists/* \
  && pip install --no-cache-dir -r requirements-pep.txt ".[pep]"
 COPY scripts scripts
