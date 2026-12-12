@@ -113,6 +113,14 @@ def _signature_ok(token, alg, jwks, secret):
         raise OidcError("signature", f"the ID token is not a compact JWS: {err}", cause=err) from err
     if alg.startswith("HS"):
         key = secret if isinstance(secret, bytes) else secret.encode("utf-8")
+        # RFC 7518 section 3.2: the key must be at least the hash's size, checked before any MAC.
+        size = int(alg[2:]) // 8
+        if len(key) < size:
+            raise OidcError(
+                "signature",
+                f"the ID token was refused: the client secret is {len(key)} octets; "
+                f"{alg} needs at least {size} (RFC 7518 section 3.2)",
+            )
         return verify_signature(key, alg, signing_input, signature)
     header = _decode_part(token, 0, "header")
     kid = header.get("kid") if isinstance(header.get("kid"), str) else None
