@@ -27,17 +27,37 @@ def _same(left, right):
     return len(a) == len(b) and hmac.compare_digest(a, b)
 
 
+# The hash behind at_hash, c_hash and s_hash for each alg (iya-sts's table; no standard covers the
+# post-quantum and composite algorithms). Never inferred from the digits in the name.
+_SHAKE256_114 = "shake256/114"
+HASH_CLAIM_ALGORITHMS = {
+    "HS256": "sha256", "RS256": "sha256", "PS256": "sha256", "ES256": "sha256", "ES256K": "sha256",
+    "HS384": "sha384", "RS384": "sha384", "PS384": "sha384", "ES384": "sha384",
+    "HS512": "sha512", "RS512": "sha512", "PS512": "sha512", "ES512": "sha512",
+    # EdDSA is SHA-512 on both curves: iya-sts does not switch on the key's crv.
+    "EdDSA": "sha512",
+    # RFC 9864's Ed25519 is EdDSA on Ed25519; iya-sts never signs it in JOSE.
+    "Ed25519": "sha512",
+    "ML-DSA-44": "sha256", "ML-DSA-65": "sha384", "ML-DSA-87": "sha512",
+    "SLH-DSA-SHA2-128s": "sha256", "SLH-DSA-SHAKE-128s": "sha256",
+    "ML-DSA-44-ES256": "sha256", "ML-DSA-65-ES256": "sha256",
+    "ML-DSA-65-ES384": "sha384", "ML-DSA-87-ES384": "sha384",
+    "ML-DSA-44-Ed25519": "sha512", "ML-DSA-65-Ed25519": "sha512",
+    "ML-DSA-87-Ed448": _SHAKE256_114,
+}
+
+
 def hash_claim(value, alg):
-    """The hash half an at_hash or c_hash is: base64url of the left half of the digest the alg names."""
-    if alg in ("EdDSA", "Ed25519"):
-        name = "sha512"
-    elif "384" in alg:
-        name = "sha384"
-    elif "512" in alg:
-        name = "sha512"
+    """The hash half an at_hash, c_hash or s_hash is: base64url of the left half of H(value).
+
+    H comes from HASH_CLAIM_ALGORITHMS; an alg not in it uses SHA-256.
+    """
+    name = HASH_CLAIM_ALGORITHMS.get(alg, "sha256")
+    data = value.encode("utf-8")
+    if name == _SHAKE256_114:
+        digest = hashlib.shake_256(data).digest(114)
     else:
-        name = "sha256"
-    digest = hashlib.new(name, value.encode("utf-8")).digest()
+        digest = hashlib.new(name, data).digest()
     return b64url_encode(digest[: len(digest) // 2])
 
 
