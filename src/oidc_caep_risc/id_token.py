@@ -12,6 +12,7 @@ from .backchannel import send
 from .discovery import ASYMMETRIC_JWS_ALGS
 from .errors import OidcError
 from .keys import alg_spec, public_key_from_jwk, verify_signature
+from .sigalgs import key_fits
 
 # typ values that are some other token. An ID token must not carry one (RFC 8725).
 _NOT_ID_TOKEN = {
@@ -77,6 +78,8 @@ def _candidates(jwks, alg, kid):
             continue
         if jwk.get("alg") and jwk.get("alg") != alg:
             continue
+        if not key_fits(jwk, alg):
+            continue
         found.append(jwk)
     return found
 
@@ -89,7 +92,8 @@ def _signature_ok(token, alg, jwks, secret):
     except Exception as err:
         raise OidcError("signature", f"the ID token is not a compact JWS: {err}", cause=err) from err
     if alg.startswith("HS"):
-        return verify_signature(secret.encode("utf-8"), alg, signing_input, signature)
+        key = secret if isinstance(secret, bytes) else secret.encode("utf-8")
+        return verify_signature(key, alg, signing_input, signature)
     header = _decode_part(token, 0, "header")
     kid = header.get("kid") if isinstance(header.get("kid"), str) else None
     keys = _candidates(jwks, alg, kid)
@@ -97,7 +101,7 @@ def _signature_ok(token, alg, jwks, secret):
         raise OidcError("signature", "signature verification failed: no applicable key")
     for jwk in keys:
         try:
-            key = public_key_from_jwk(jwk)
+            key = public_key_from_jwk(jwk, alg)
         except OidcError:
             continue
         if verify_signature(key, alg, signing_input, signature):

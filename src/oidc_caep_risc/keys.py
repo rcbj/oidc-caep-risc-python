@@ -1,6 +1,10 @@
 # SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 # SPDX-License-Identifier: MIT
-"""JWS key import and verify/sign. HMAC is only used when an ID token names it."""
+"""JWS key import and verify/sign. HMAC is only used when an ID token names it.
+
+Verification of every asymmetric algorithm goes through sigalgs; signing (client assertions,
+DPoP) stays RSA, ECDSA P-256/384/521 and Ed25519.
+"""
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -9,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 from .b64 import b64url_decode
 from .errors import OidcError
+from .sigalgs import JWS_ALGS, JwsKey, jws_key
 
 _HASHES = {
     "sha256": hashes.SHA256(),
@@ -36,6 +41,8 @@ _ALG = {
     "HS384": ("oct", "sha384", "hmac"),
     "HS512": ("oct", "sha512", "hmac"),
 }
+# Verify-only algorithms (ES256K, ML-DSA, SLH-DSA, composite ML-DSA): sigalgs verifies them.
+_ALG.update({alg: (kty, None, "sigalgs") for alg, kty in JWS_ALGS.items() if alg not in _ALG})
 
 
 def alg_spec(alg):
@@ -47,8 +54,21 @@ def _uint(value):
     return int.from_bytes(raw, "big")
 
 
-def public_key_from_jwk(jwk):
-    """A public key object from a JWK. The caller has already filtered kty."""
+def public_key_from_jwk(jwk, alg=None):
+    """A public key object from a JWK. The caller has already filtered kty.
+
+    With alg, the key is bound to that algorithm (sigalgs): its type, curve and, for an AKP key,
+    alg must fit, and EdDSA runs the curve the key's crv names (Ed25519 or Ed448).
+    """
+    if alg is not None and alg in JWS_ALGS:
+        try:
+            return jws_key(jwk, alg)
+        except Exception as err:
+            raise OidcError(
+                "signature",
+                f"the transmitter's key {jwk.get('kid') or ''} cannot be read: {err}",
+                cause=err,
+            ) from err
     try:
         kty = jwk.get("kty")
         if kty == "RSA":
@@ -137,6 +157,10 @@ def verify_signature(key, alg, signing_input, signature):
     """True when signature matches. A malformed signature is a miss, not an exception."""
     spec = _ALG.get(alg)
     if spec is None or key is None:
+        return False
+    if isinstance(key, JwsKey):
+        return key.alg == alg and key.verify(signing_input, signature)
+    if spec[2] == "sigalgs":
         return False
     try:
         if spec[2] == "hmac":

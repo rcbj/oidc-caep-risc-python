@@ -6,7 +6,7 @@ A confidential OpenID Connect relying party for a traditional Python application
 
 The license is the MIT License in `LICENSE`. A pull request merged into `main` publishes the package to PyPI after the test workflow succeeds on that commit. A direct push does not. There is no API token: PyPI Trusted Publishing trades the workflow's GitHub OIDC token for a short-lived upload token, from the `pypi` environment, and PyPI holds the publisher for this repository and `publish.yml`. A release happens when the library's files changed since the last release's tag: `publish.yml` takes one patch above the highest published version, publishes it, and creates the matching tag and GitHub Release. A change to tests, the demo, or the docs releases nothing. To choose a version or start a new minor, raise `VERSION`; the version is stamped in CI and is not committed, so the manifests can trail what is published. A merge to `main` publishes this package.
 
-Python 3.11 or later. The dependency is `cryptography`.
+Python 3.11 or later. The dependencies are `cryptography` (47 or later: ML-DSA) and `pqcrypto` (SLH-DSA).
 
 ## Layout
 
@@ -40,6 +40,7 @@ The same settings and defaults are in all seven `oidc-caep-risc` libraries; READ
 - `par` and `dpop` are `auto`/`always`/`never`. Both are decided in `__init__` (`_par_decision`, `_dpop_key`), so a misconfiguration fails at creation. `discovery.py` keeps `require_pushed_authorization_requests` and `dpop_signing_alg_values_supported`.
 - DPoP lives in `dpop.py` (`DPoPKey`: the ES256 key, proofs, the RFC 7638 thumbprint for `dpop_jkt`, the latest `DPoP-Nonce` per origin). `_form` (PAR and token) and `resource_request` (UserInfo, the SSF transmitter) send proofs and retry a nonce challenge once. `_token` refuses a `token_type` that does not match whether a proof was sent. `backchannel.send()` returns response headers for this.
 - The SSF receiver takes `relying_party=`; with it every transmitter call goes through `rp.resource_request` with the client-credentials token, and an ended session is also removed from `rp.sessions`.
+- Signatures: `sigalgs.py` verifies every asymmetric JWS algorithm iya-sts signs (RS/PS/ES 256/384/512, ES256K, EdDSA on Ed25519 and Ed448 by the key's crv, Ed25519, ML-DSA-44/65/87, SLH-DSA-SHA2/SHAKE-128s, the seven composite ML-DSA algorithms in -07 and -03 encodings); `keys.py` keeps HMAC and the signing side. `ASYMMETRIC_JWS_ALGS` and the SET receiver's `SUPPORTED_JWS_ALGS` come from `sigalgs.JWS_ALGS`. `tests/test_signature_algorithms.py` runs the iya-sts interop vectors in `tests/fixtures/sig-interop`.
 - ID tokens: `idTokenSigningAlgs` default `["RS256"]`, intersected with the advertised list; `none` never; HMAC only when named. `requireIdTokenTypAndAtHash` (default true) makes `typ` and `at_hash` required (UserInfo JWTs are not held to `typ`). `iat` beyond `clockToleranceSec` in the future is refused.
 - `acr`: requested values travel in the transaction; `complete()` requires a matching `acr`. `refresh()` does not check it.
 - `session_cache.py`: `SessionTokenStore` (get/set/delete) and the default `MemorySessionTokenStore`. `complete(session_id=)`, `remember_session`, `access_token_for` (30 s floor, refresh on demand, entry removed on failure), `forget_session`.
