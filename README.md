@@ -31,7 +31,7 @@ The JSON keys are the same in all seven `oidc-caep-risc` libraries. The same def
 | `dpop` | `auto` | DPoP (RFC 9449). `auto` uses DPoP when the provider advertises ES256 in `dpop_signing_alg_values_supported`; `always` fails at creation when it does not; `never` sends no proofs. |
 | `dpopKey` | none | A PEM P-256 private key (or `file:`, `env:`, a path) for an application that runs several processes. Without it the client generates an ES256 key pair when it is created and holds it in memory only. |
 | `acrValues` | none | `acr_values` for every authorization request (a string or a list). `authorize(acr_values=...)` overrides it. When either names values, the ID token from the code exchange must carry `acr`, and it must be one of them. The refresh path does not re-check `acr`. |
-| `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithm allow-list, from the asymmetric algorithms in *Signature algorithms* (RSA, ECDSA with ES256K, EdDSA on Ed25519 and Ed448, ML-DSA, SLH-DSA, composite ML-DSA). Only algorithms the provider also advertises remain, and none left fails at creation. `none` is never accepted. An HMAC algorithm (`HS256`, `HS384`, `HS512`) is accepted only when named here. The client secret is then the key, and RFC 7518 section 3.2 requires it to be at least the hash's size: 32 octets for `HS256`, 48 for `HS384`, 64 for `HS512` (octets of its UTF-8 encoding). A shorter secret refuses every such ID token with a `signature` error naming the minimum, before any MAC is computed; a client registered with a shorter secret must be given a new one. |
+| `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithm allow-list, from [Signature algorithms](#signature-algorithms). Only algorithms the provider also advertises remain, and none left fails at creation. `none` is never accepted. An HMAC algorithm (`HS256`, `HS384`, `HS512`) is accepted only when named here, and the client secret must then be at least the hash's size (see [Signature algorithms](#signature-algorithms)); a client registered with a shorter secret must be given a new one. |
 | `idTokenSignedResponseAlg` | none | One pinned algorithm. It replaces the list and must be advertised. |
 | `requireIdTokenTypAndAtHash` | `true` | The ID token header must carry `typ` `JWT` or `application/jwt` (case-insensitive), and when the token response carries an access token the ID token must carry a matching `at_hash`. `false` checks both only when present. |
 | `clockToleranceSec` | `30` | Skew allowed on `exp`, `nbf` and `iat`. An `iat` more than this in the future is refused. |
@@ -62,20 +62,45 @@ rp.forget_session(sid)                                 # sign-out
 
 ## Signature algorithms
 
-`src/oidc_caep_risc/sigalgs.py` verifies every signature iya-sts can put on what this library receives. The verifier picks the algorithm from its own list and the key, never from the token alone: the key's `kty` must fit, an `EC` key's `crv` must be the algorithm's curve, and an `AKP` key's `alg` must name the algorithm.
+`src/oidc_caep_risc/sigalgs.py` verifies every signature iya-sts can put on what this library receives: Security Event Tokens, ID Tokens, and signed UserInfo responses (`application/jwt`, checked as ID Tokens are). The verifier picks the algorithm from its own list and the key, never from the token alone. Security Event Tokens take every asymmetric algorithm below. ID Tokens and signed UserInfo take the ones `idTokenSigningAlgs` names (default `RS256`) that the provider also advertises.
 
-Security Event Tokens take every asymmetric algorithm below. ID tokens take the algorithms `idTokenSigningAlgs` names from the same list, plus `HS256`, `HS384` and `HS512` (the client secret) when named there. The client secret must be at least 32, 48 or 64 octets for `HS256`, `HS384` or `HS512` (RFC 7518 section 3.2); a shorter one is refused before the MAC is computed, and a client registered with one must be given a new secret. `at_hash` and `c_hash` use iya-sts's per-algorithm hash table (`id_token.HASH_CLAIM_ALGORITHMS`), not the digits in the name: SHA-256 for the 256 algorithms, ES256K, ML-DSA-44, SLH-DSA, ML-DSA-44-ES256 and ML-DSA-65-ES256; SHA-384 for the 384 algorithms, ML-DSA-65, ML-DSA-65-ES384 and ML-DSA-87-ES384; SHA-512 for the 512 algorithms, EdDSA (both curves), Ed25519, ML-DSA-87 and the Ed25519 composites; SHAKE256 with 114 octets for ML-DSA-87-Ed448.
+| Algorithm | Kind | Verified on | Notes |
+|---|---|---|---|
+| `RS256` | RSASSA-PKCS1-v1_5, SHA-256 | SETs, ID Tokens, UserInfo | `RSA` key, 2048 bits or more |
+| `RS384` | RSASSA-PKCS1-v1_5, SHA-384 | SETs, ID Tokens, UserInfo | `RSA` key, 2048 bits or more |
+| `RS512` | RSASSA-PKCS1-v1_5, SHA-512 | SETs, ID Tokens, UserInfo | `RSA` key, 2048 bits or more |
+| `PS256` | RSASSA-PSS, SHA-256 | SETs, ID Tokens, UserInfo | `RSA` key, 2048 bits or more; salt = hash length |
+| `PS384` | RSASSA-PSS, SHA-384 | SETs, ID Tokens, UserInfo | `RSA` key, 2048 bits or more; salt = hash length |
+| `PS512` | RSASSA-PSS, SHA-512 | SETs, ID Tokens, UserInfo | `RSA` key, 2048 bits or more; salt = hash length |
+| `ES256` | ECDSA P-256, SHA-256 | SETs, ID Tokens, UserInfo | `EC` key on `P-256`; signature `r \|\| s`, never DER |
+| `ES384` | ECDSA P-384, SHA-384 | SETs, ID Tokens, UserInfo | `EC` key on `P-384`; `r \|\| s` |
+| `ES512` | ECDSA P-521, SHA-512 | SETs, ID Tokens, UserInfo | `EC` key on `P-521`; `r \|\| s` |
+| `ES256K` | ECDSA secp256k1, SHA-256 (RFC 8812) | SETs, ID Tokens, UserInfo | `EC` key on `secp256k1`; `r \|\| s` |
+| `EdDSA` | EdDSA (RFC 8037), Ed25519 or Ed448 | SETs, ID Tokens, UserInfo | `OKP` key; its `crv` decides the curve; empty context |
+| `Ed25519` | EdDSA on Ed25519 (RFC 9864) | SETs, ID Tokens, UserInfo | `OKP` key with `crv` `Ed25519` only |
+| `ML-DSA-44` | ML-DSA (FIPS 204, RFC 9964) | SETs, ID Tokens, UserInfo | `AKP` key whose `alg` is `ML-DSA-44`; pure, empty context |
+| `ML-DSA-65` | ML-DSA (FIPS 204, RFC 9964) | SETs, ID Tokens, UserInfo | `AKP` key whose `alg` is `ML-DSA-65`; pure, empty context |
+| `ML-DSA-87` | ML-DSA (FIPS 204, RFC 9964) | SETs, ID Tokens, UserInfo | `AKP` key whose `alg` is `ML-DSA-87`; pure, empty context |
+| `SLH-DSA-SHA2-128s` | SLH-DSA (FIPS 205) | SETs, ID Tokens, UserInfo | `AKP` key; pure, empty context; draft JOSE name |
+| `SLH-DSA-SHAKE-128s` | SLH-DSA (FIPS 205) | SETs, ID Tokens, UserInfo | `AKP` key; pure, empty context; draft JOSE name |
+| `ML-DSA-44-ES256` | Composite ML-DSA-44 + ECDSA P-256 | SETs, ID Tokens, UserInfo | `AKP` key; draft name; -07 and -03 encodings |
+| `ML-DSA-65-ES256` | Composite ML-DSA-65 + ECDSA P-256 | SETs, ID Tokens, UserInfo | `AKP` key; draft name; -07 and -03 encodings |
+| `ML-DSA-65-ES384` | Composite ML-DSA-65 + ECDSA P-384 | SETs, ID Tokens, UserInfo | `AKP` key; draft name; -07 and -03 encodings |
+| `ML-DSA-87-ES384` | Composite ML-DSA-87 + ECDSA P-384 | SETs, ID Tokens, UserInfo | `AKP` key; draft name; -07 and -03 encodings |
+| `ML-DSA-44-Ed25519` | Composite ML-DSA-44 + Ed25519 | SETs, ID Tokens, UserInfo | `AKP` key; draft name; -07 and -03 encodings |
+| `ML-DSA-65-Ed25519` | Composite ML-DSA-65 + Ed25519 | SETs, ID Tokens, UserInfo | `AKP` key; -03 name |
+| `ML-DSA-87-Ed448` | Composite ML-DSA-87 + Ed448 | SETs, ID Tokens, UserInfo | `AKP` key; -03 name |
+| `HS256` | HMAC SHA-256 (client secret) | ID Tokens, UserInfo only, when named | client secret at least 32 octets |
+| `HS384` | HMAC SHA-384 (client secret) | ID Tokens, UserInfo only, when named | client secret at least 48 octets |
+| `HS512` | HMAC SHA-512 (client secret) | ID Tokens, UserInfo only, when named | client secret at least 64 octets |
 
-| Family | `alg` | Key |
-|---|---|---|
-| RSA | `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` (PSS salt = hash length) | `RSA`, 2048 bits or more |
-| ECDSA | `ES256` `ES384` `ES512` `ES256K`; signature `r \|\| s`, never DER | `EC` on `P-256`, `P-384`, `P-521`, `secp256k1` |
-| EdDSA | `EdDSA` (RFC 8037): the key's `crv` decides, Ed25519 or Ed448 (empty context); `Ed25519` (RFC 9864) on an Ed25519 key only | `OKP` |
-| ML-DSA (FIPS 204, RFC 9964) | `ML-DSA-44` `ML-DSA-65` `ML-DSA-87`, pure, empty context | `AKP` |
-| SLH-DSA (FIPS 205) | `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s`, pure, empty context | `AKP` |
-| Composite ML-DSA (draft-ietf-jose-pq-composite-sigs-07 and -03) | `ML-DSA-44-ES256` `ML-DSA-65-ES256` `ML-DSA-65-ES384` `ML-DSA-87-ES384` `ML-DSA-44-Ed25519` `ML-DSA-65-Ed25519` `ML-DSA-87-Ed448`; both halves must verify; the -07 (`0x04` point, DER) and -03 (`x \|\| y`, `r \|\| s`) ECDSA encodings are both read | `AKP` |
-
-ML-DSA, ECDSA, EdDSA and RSA are the `cryptography` package's (47 or later has ML-DSA with a context string). SLH-DSA is [`pqcrypto`](https://pypi.org/project/pqcrypto/) (Apache-2.0), because `cryptography` has no SLH-DSA. `tests/test_signature_algorithms.py` runs every vector in `tests/fixtures/sig-interop` (made by iya-sts's signer) through the library's public verification path and fails if a listed algorithm has no passing vector.
+- **Composites**: the draft-ietf-jose-pq-composite-sigs-07 encodings (`0x04` point, DER ECDSA) and the -03 ones (`x || y`, `r || s`) are both accepted, and both halves must verify. `ML-DSA-65-Ed25519` and `ML-DSA-87-Ed448` are -03 names. The `ML-DSA-*` names alone are registered (RFC 9964); the SLH-DSA and composite names are draft names.
+- **Keys**: chosen by `kid`, and the key must fit the algorithm: `kty`, an `EC` key's curve, an `OKP` key's `crv`, an `AKP` key's `alg`. An RSA key under 2048 bits is refused.
+- **Refused**: `alg` `none` everywhere; `HS256`/`HS384`/`HS512` on Security Event Tokens, and on ID Tokens unless `idTokenSigningAlgs` names them.
+- **HMAC client secret**: RFC 7518 section 3.2 requires the client secret (the octets of its UTF-8 encoding) to be at least the hash's size: 32 octets for `HS256`, 48 for `HS384`, 64 for `HS512`. A shorter secret refuses every such token with a `signature` `OidcError` naming the minimum, before any MAC is computed. A client registered with a shorter secret needs a new one.
+- **`at_hash` and `c_hash`** use iya-sts's per-algorithm hash table (`id_token.HASH_CLAIM_ALGORITHMS`), not the digits in the name: SHA-256 for `RS256` `PS256` `ES256` `HS256` `ES256K` `ML-DSA-44` `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s` `ML-DSA-44-ES256` `ML-DSA-65-ES256`; SHA-384 for `RS384` `PS384` `ES384` `HS384` `ML-DSA-65` `ML-DSA-65-ES384` `ML-DSA-87-ES384`; SHA-512 for `RS512` `PS512` `ES512` `HS512` `EdDSA` (both curves) `Ed25519` `ML-DSA-87` `ML-DSA-44-Ed25519` `ML-DSA-65-Ed25519`; SHAKE256 with 114 octets for `ML-DSA-87-Ed448`.
+- **Runtime**: Python 3.11 or later. RSA, ECDSA, EdDSA, HMAC and ML-DSA are the [`cryptography`](https://pypi.org/project/cryptography/) package's, 47 or later (Apache-2.0 or BSD-3-Clause; 47 has ML-DSA with a context string). SLH-DSA is [`pqcrypto`](https://pypi.org/project/pqcrypto/) 1.0.0 or later (Apache-2.0), because `cryptography` has no SLH-DSA.
+- **Interop**: `tests/test_signature_algorithms.py` runs every vector in `tests/fixtures/sig-interop` (made by iya-sts's own signer) through the library's public verification paths, and fails if an algorithm on the library's allow-list has no passing vector. `tests/test_client_profile.py` holds the HMAC secret-length tests.
 
 ## Embedded PEP
 
