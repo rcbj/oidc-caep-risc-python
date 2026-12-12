@@ -64,7 +64,7 @@ rp.forget_session(sid)                                 # sign-out
 
 `src/oidc_caep_risc/sigalgs.py` verifies every signature iya-sts can put on what this library receives. The verifier picks the algorithm from its own list and the key, never from the token alone: the key's `kty` must fit, an `EC` key's `crv` must be the algorithm's curve, and an `AKP` key's `alg` must name the algorithm.
 
-Security Event Tokens take every asymmetric algorithm below. ID tokens take the algorithms `idTokenSigningAlgs` names from the same list, plus `HS256`, `HS384` and `HS512` (the client secret) when named there.
+Security Event Tokens take every asymmetric algorithm below. ID tokens take the algorithms `idTokenSigningAlgs` names from the same list, plus `HS256`, `HS384` and `HS512` (the client secret) when named there. `at_hash` and `c_hash` use iya-sts's per-algorithm hash table (`id_token.HASH_CLAIM_ALGORITHMS`), not the digits in the name: SHA-256 for the 256 algorithms, ES256K, ML-DSA-44, SLH-DSA, ML-DSA-44-ES256 and ML-DSA-65-ES256; SHA-384 for the 384 algorithms, ML-DSA-65, ML-DSA-65-ES384 and ML-DSA-87-ES384; SHA-512 for the 512 algorithms, EdDSA (both curves), Ed25519, ML-DSA-87 and the Ed25519 composites; SHAKE256 with 114 octets for ML-DSA-87-Ed448.
 
 | Family | `alg` | Key |
 |---|---|---|
