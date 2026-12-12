@@ -21,7 +21,7 @@ from oidc_caep_risc.b64 import b64url_encode
 from oidc_caep_risc.keys import verify_signature
 
 CLIENT = "oidc-caep-risc-python-demo"
-SECRET = "test-secret"
+SECRET = "test-secret-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"  # 64 octets: long enough for HS512 (RFC 7518 section 3.2)
 SCOPES = "openid profile email offline_access ssf.read ssf.manage"
 
 _PRIVATE = rsa.generate_private_key(public_exponent=65537, key_size=2048)
