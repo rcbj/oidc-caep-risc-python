@@ -9,7 +9,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [{ name = "Iya CyberSecurity Solutions, LLC" }]
-dependencies = ["cryptography"]
+dependencies = ["cryptography>=47", "pqcrypto>=1.0.0"]
 
 [project.optional-dependencies]
 dev = ["pytest"]

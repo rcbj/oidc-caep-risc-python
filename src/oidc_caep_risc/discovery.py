@@ -6,11 +6,12 @@ from urllib.parse import urlsplit
 
 from .backchannel import send
 from .errors import OidcError
+from .sigalgs import JWS_ALGS
 
-# Asymmetric JWS algorithms this client verifies. HMAC algorithms are accepted only when named explicitly.
-ASYMMETRIC_JWS_ALGS = (
-    "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA", "Ed25519",
-)
+# Asymmetric JWS algorithms this client verifies: RS/PS/ES 256/384/512, ES256K, EdDSA (Ed25519 and
+# Ed448), Ed25519, ML-DSA-44/65/87, SLH-DSA-SHA2-128s, SLH-DSA-SHAKE-128s and the composite ML-DSA
+# algorithms. HMAC algorithms are accepted only when named explicitly.
+ASYMMETRIC_JWS_ALGS = tuple(JWS_ALGS)
 
 # The scopes the demo and RelyingParty ask for unless the configuration names others.
 DEFAULT_SCOPES = "openid profile email offline_access ssf.read ssf.manage"

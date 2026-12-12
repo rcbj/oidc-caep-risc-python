@@ -7,6 +7,7 @@ import json
 from ..b64 import b64url_decode
 from ..errors import OidcError
 from ..keys import _ALG, public_key_from_jwk, verify_signature
+from ..sigalgs import key_fits
 
 SUPPORTED_JWS_ALGS = tuple(alg for alg, spec in _ALG.items() if spec[2] != "hmac")
 
@@ -44,17 +45,18 @@ def verify_compact_jws(token, keys):
         and jwk.get("kty") == spec[0]
         and (not jwk.get("use") or jwk.get("use") == "sig")
         and (not jwk.get("alg") or jwk.get("alg") == alg)
+        and key_fits(jwk, alg)
     ]
     if not candidates:
         suffix = f" with kid {kid}" if kid else ""
-        raise OidcError("signature", f"the transmitter publishes no {spec[0]} signing key{suffix}")
+        raise OidcError("signature", f"the transmitter publishes no {spec[0]} signing key{suffix} for {alg}")
     try:
         signature = b64url_decode(parts[2], "signature")
     except Exception as err:
         raise OidcError("signature", "the SET's signature is not base64url", cause=err) from err
     data = f"{parts[0]}.{parts[1]}".encode("ascii")
     for jwk in candidates:
-        key = public_key_from_jwk(jwk)
+        key = public_key_from_jwk(jwk, alg)
         if verify_signature(key, alg, data, signature):
             return {"header": header, "payload": payload}
     raise OidcError("signature", "the SET's signature does not verify against the transmitter's keys")
