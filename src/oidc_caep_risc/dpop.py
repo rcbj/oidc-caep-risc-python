@@ -1,6 +1,11 @@
 # SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 # SPDX-License-Identifier: MIT
-"""DPoP (RFC 9449): an ES256 key held by this relying party, and the proofs it signs."""
+"""DPoP (RFC 9449): a key held by this relying party, and the proofs it signs.
+
+The key signs with any algorithm iya-sts accepts for DPoP (signer.SIGNING_ALGS): ES256 by
+default, or the algorithm of the key the application supplies (dpopKey) or of dpopAlg. EdDSA
+on Ed448 is refused here: iya-sts refuses an Ed448 DPoP proof until rcbj/iya-sts#2708.
+"""
 
 import hashlib
 import json
@@ -10,14 +15,14 @@ import time
 import uuid
 from urllib.parse import urlsplit, urlunsplit
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-
 from .b64 import b64url_encode
 from .errors import OidcError
-from .keys import sign_jws
+from .keys import load_private_key
+from .signer import SIGNING_ALGS, Signer, generate_signer, jwk_thumbprint
 
-DPOP_ALG = "ES256"
+DPOP_ALG = "ES256"  # the default
+DPOP_ED448_REFUSED = ("EdDSA on Ed448 is refused for DPoP: iya-sts ties a DPoP EdDSA key to Ed25519 "
+                      "until rcbj/iya-sts#2708 is fixed; use Ed25519 or another algorithm")
 DPOP_MODES = ("auto", "always", "never")
 
 _RESOURCE_NONCE = re.compile(r'error\s*=\s*"?use_dpop_nonce"?', re.IGNORECASE)
@@ -40,15 +45,16 @@ def access_token_hash(access_token):
     return b64url_encode(hashlib.sha256(access_token.encode("ascii")).digest())
 
 
-def load_dpop_key(pem):
-    """A P-256 private key from PEM. Any other key is a configuration error."""
-    try:
-        key = serialization.load_pem_private_key(pem.encode("utf-8"), password=None)
-    except Exception as err:
-        raise OidcError("config", f"dpopKey could not be read: {err}", cause=err) from err
-    if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
-        raise OidcError("config", "dpopKey must be a P-256 (ES256) private key")
-    return key
+def load_dpop_key(pem, alg=None):
+    """A DPoP Signer from a PEM, a private JWK or a cryptography key; alg (optional) must fit it."""
+    signer = load_private_key(pem, alg, what="dpopKey")
+    _check_dpop(signer)
+    return signer
+
+
+def _check_dpop(signer):
+    if signer.alg == "EdDSA" and signer.public_jwk.get("crv") == "Ed448":
+        raise OidcError("config", f"dpopKey: {DPOP_ED448_REFUSED}")
 
 
 def is_nonce_challenge(status, oauth_error, www_authenticate):
@@ -61,29 +67,31 @@ def is_nonce_challenge(status, oauth_error, www_authenticate):
 
 
 class DPoPKey:
-    """An ES256 key pair, in memory only unless the application supplied the PEM, and the latest nonce per origin."""
+    """A DPoP key pair, in memory only unless the application supplied it, and the latest nonce per origin.
 
-    def __init__(self, private_key=None):
-        self._key = private_key or ec.generate_private_key(ec.SECP256R1())
-        numbers = self._key.public_key().public_numbers()
-        self.public_jwk = {
-            "kty": "EC",
-            "crv": "P-256",
-            "x": b64url_encode(numbers.x.to_bytes(32, "big")),
-            "y": b64url_encode(numbers.y.to_bytes(32, "big")),
-        }
+    private_key is a signer.Signer, a cryptography private key, a PEM or a private JWK; without
+    one a new key for alg (default ES256) is made.
+    """
+
+    def __init__(self, private_key=None, alg=None):
+        if alg is not None and alg not in SIGNING_ALGS:
+            raise OidcError("config", f"dpopAlg {alg} is not one of {', '.join(SIGNING_ALGS)}")
+        if private_key is None:
+            self._signer = generate_signer(alg or DPOP_ALG)
+        elif isinstance(private_key, Signer):
+            self._signer = private_key.with_alg(alg) if alg else private_key
+        else:
+            self._signer = load_private_key(private_key, alg, what="dpopKey")
+        _check_dpop(self._signer)
+        self.alg = self._signer.alg
+        self.public_jwk = dict(self._signer.public_jwk)
         self._nonces = {}
         self._lock = threading.Lock()
 
     @property
     def thumbprint(self):
-        """The RFC 7638 JWK SHA-256 thumbprint, the value of dpop_jkt."""
-        canonical = json.dumps(
-            {name: self.public_jwk[name] for name in ("crv", "kty", "x", "y")},
-            separators=(",", ":"),
-            sort_keys=True,
-        )
-        return b64url_encode(hashlib.sha256(canonical.encode("utf-8")).digest())
+        """The RFC 7638 JWK SHA-256 thumbprint (AKP: alg, kty, pub), the value of dpop_jkt."""
+        return jwk_thumbprint(self.public_jwk)
 
     def nonce_for(self, url):
         with self._lock:
@@ -99,7 +107,7 @@ class DPoPKey:
 
     def proof(self, method, url, access_token=None, nonce=None):
         """A DPoP proof JWT for one request. A resource request's proof carries ath."""
-        header = {"typ": "dpop+jwt", "alg": DPOP_ALG, "jwk": dict(self.public_jwk)}
+        header = {"typ": "dpop+jwt", "alg": self.alg, "jwk": dict(self.public_jwk)}
         payload = {
             "jti": str(uuid.uuid4()),
             "htm": method.upper(),
@@ -116,5 +124,5 @@ class DPoPKey:
             + "."
             + b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
         )
-        signature = sign_jws(self._key, DPOP_ALG, signing_input.encode("ascii"))
+        signature = self._signer.sign(signing_input.encode("ascii"))
         return signing_input + "." + b64url_encode(signature)

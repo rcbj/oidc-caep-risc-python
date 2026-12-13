@@ -69,6 +69,9 @@ def validate_provider_metadata(raw, expected_issuer=None):
     for key in (
         "token_endpoint_auth_methods_supported", "code_challenge_methods_supported", "scopes_supported",
         "grant_types_supported", "dpop_signing_alg_values_supported",
+        "token_endpoint_auth_signing_alg_values_supported",
+        "id_token_encryption_alg_values_supported", "id_token_encryption_enc_values_supported",
+        "userinfo_encryption_alg_values_supported", "userinfo_encryption_enc_values_supported",
     ):
         if key in raw and raw[key] is not None:
             if not isinstance(raw[key], list):

@@ -179,8 +179,12 @@ def test_dpop_key_from_pem(stub):
         resolved = resolve_config(_minimal(stub, dpopKey="dpop.pem"), directory)
         assert RelyingParty.create(resolved).dpop.thumbprint == rp.dpop.thumbprint
     _other, p384 = _ec_pem(ec.SECP384R1())
-    with pytest.raises(OidcError, match="P-256"):
-        RelyingParty.create(_minimal(stub, dpopKey=p384))
+    # A P-384 key signs ES384; a provider that advertises only ES256 for DPoP refuses it.
+    with pytest.raises(OidcError, match="does not advertise ES384 for DPoP"):
+        RelyingParty.create(_minimal(stub, dpopKey=p384, dpop="always"))
+    stub["dpop_algs"] = ["ES256", "ES384"]
+    assert RelyingParty.create(_minimal(stub, dpopKey=p384)).dpop.alg == "ES384"
+    stub["dpop_algs"] = ["ES256"]
     with pytest.raises(OidcError, match="dpopKey"):
         RelyingParty.create(_minimal(stub, dpopKey="dpop.pem"))
     # Two clients without dpopKey hold different in-memory keys.
