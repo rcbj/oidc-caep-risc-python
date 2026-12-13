@@ -29,6 +29,7 @@ The JSON keys are the same in all seven `oidc-caep-risc` libraries. The same def
 |---|---|---|
 | `par` | `auto` | Pushed authorization requests (RFC 9126). `auto` pushes when the provider has a PAR endpoint, `always` fails at creation without one, `never` does not push. When discovery says `require_pushed_authorization_requests: true`, `never` fails at creation and `auto` always pushes. |
 | `dpop` | `auto` | DPoP (RFC 9449). `auto` uses DPoP when the provider advertises ES256 in `dpop_signing_alg_values_supported`; `always` fails at creation when it does not; `never` sends no proofs. |
+| `privateKeyAlg` | `RS256` | The `private_key_jwt` client assertion's algorithm; see [Signed by the library](#signed-by-the-library). |
 | `dpopKey` | none | A PEM P-256 private key (or `file:`, `env:`, a path) for an application that runs several processes. Without it the client generates an ES256 key pair when it is created and holds it in memory only. |
 | `acrValues` | none | `acr_values` for every authorization request (a string or a list). `authorize(acr_values=...)` overrides it. When either names values, the ID token from the code exchange must carry `acr`, and it must be one of them. The refresh path does not re-check `acr`. |
 | `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithm allow-list, from [Signature algorithms](#signature-algorithms). Only algorithms the provider also advertises remain, and none left fails at creation. `none` is never accepted. An HMAC algorithm (`HS256`, `HS384`, `HS512`) is accepted only when named here, and the client secret must then be at least the hash's size (see [Signature algorithms](#signature-algorithms)); a client registered with a shorter secret must be given a new one. |
@@ -61,6 +62,8 @@ rp.forget_session(sid)                                 # sign-out
 `access_token_for` returns the cached access token while it has more than 30 seconds left; otherwise it refreshes with the refresh token (with a DPoP proof when DPoP is in use) and updates the cache. A failed refresh, or an expired token with no refresh token, removes the entry and raises `OidcError`. The default store is `MemorySessionTokenStore`. Pass `session_store=` to `create` or `from_file` with a `SessionTokenStore` (`get`, `set`, `delete`; JSON-serializable entries) to share entries across processes. The entries hold tokens; a shared store must keep them confidential.
 
 ## Signature algorithms
+
+### Verified
 
 `src/oidc_caep_risc/sigalgs.py` verifies every signature iya-sts can put on what this library receives: Security Event Tokens, ID Tokens, and signed UserInfo responses (`application/jwt`, checked as ID Tokens are). The verifier picks the algorithm from its own list and the key, never from the token alone. Security Event Tokens take every asymmetric algorithm below. ID Tokens and signed UserInfo take the ones `idTokenSigningAlgs` names (default `RS256`) that the provider also advertises.
 
@@ -101,6 +104,23 @@ rp.forget_session(sid)                                 # sign-out
 - **`at_hash` and `c_hash`** use iya-sts's per-algorithm hash table (`id_token.HASH_CLAIM_ALGORITHMS`), not the digits in the name: SHA-256 for `RS256` `PS256` `ES256` `HS256` `ES256K` `ML-DSA-44` `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s` `ML-DSA-44-ES256` `ML-DSA-65-ES256`; SHA-384 for `RS384` `PS384` `ES384` `HS384` `ML-DSA-65` `ML-DSA-65-ES384` `ML-DSA-87-ES384`; SHA-512 for `RS512` `PS512` `ES512` `HS512` `EdDSA` (both curves) `Ed25519` `ML-DSA-87` `ML-DSA-44-Ed25519` `ML-DSA-65-Ed25519`; SHAKE256 with 114 octets for `ML-DSA-87-Ed448`.
 - **Runtime**: Python 3.11 or later. RSA, ECDSA, EdDSA, HMAC and ML-DSA are the [`cryptography`](https://pypi.org/project/cryptography/) package's, 47 or later (Apache-2.0 or BSD-3-Clause; 47 has ML-DSA with a context string). SLH-DSA is [`pqcrypto`](https://pypi.org/project/pqcrypto/) 1.0.0 or later (Apache-2.0), because `cryptography` has no SLH-DSA.
 - **Interop**: `tests/test_signature_algorithms.py` runs every vector in `tests/fixtures/sig-interop` (made by iya-sts's own signer) through the library's public verification paths, and fails if an algorithm on the library's allow-list has no passing vector. `tests/test_client_profile.py` holds the HMAC secret-length tests.
+
+### Signed by the library
+
+Every signature goes through `sign_jws` (`src/oidc_caep_risc/keys.py`). ECDSA signatures are `r || s`; RSA-PSS uses MGF1 with the same hash and a salt the hash's length.
+
+| What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
+|---|---|---|---|---|
+| `private_key_jwt` client assertion at the token endpoint and the PAR endpoint (`client_auth.apply_client_auth`) | `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, `EdDSA` (Ed25519), `Ed25519` | `RS256` | RSA for `RS*`/`PS*` (no minimum size is enforced on this key); EC P-256 for `ES256`, P-384 for `ES384`, P-521 for `ES512`; Ed25519 for `EdDSA` and `Ed25519`. An unencrypted PEM private key; a key that does not fit the algorithm fails at creation (`keys.load_private_key`). Ed448, secp256k1, ML-DSA, SLH-DSA and the composites are verify-only and cannot be chosen | `tokenEndpointAuthMethod` `private_key_jwt`, `privateKey` (PEM, `file:`, `env:` or a path) or `RelyingParty(..., key=...)`, and `privateKeyAlg`. Header `alg`, `typ` `JWT` (no `kid`); claims `iss` = `sub` = client id, `aud` = the issuer, `jti` (UUID4), `iat`, `exp` = `iat` + 60 s |
+| DPoP proofs (RFC 9449) on the PAR and token endpoints and on DPoP-bound resource requests (`dpop.DPoPKey.proof`) | `ES256` only (`DPOP_ALG`) | `ES256` with a P-256 key generated in memory when the client is created | EC P-256 only; `dpopKey` must be a P-256 private key (`dpop.load_dpop_key`) | `dpop` (`auto`, `always`, `never`; `auto` uses DPoP when the provider lists `ES256` in `dpop_signing_alg_values_supported`) and `dpopKey`. Header `typ` `dpop+jwt`, `alg`, `jwk`; claims `jti`, `htm`, `htu`, `iat`, `nonce` when the server gave one, `ath` on resource requests |
+
+Request objects (JAR) are not signed: with `par` the authorization parameters are pushed as a plain form (RFC 9126), and without it they go in the query. `client_secret_basic` and `client_secret_post` sign nothing. The optional embedded PEP (`pep` section, the `iya-pep` package) signs its own assertion and DPoP proofs with `pep.assertionKey`; that is `iya-pep`'s signing, and this library only refuses a PEP key that is the `private_key_jwt` key or the DPoP key.
+
+## Encryption algorithms
+
+This library performs no encryption or decryption. An ID token, signed UserInfo response or Security Event Token must be a three-part JWS; a JWE (five parts) is refused, and no `id_token_encrypted_response_alg`, `userinfo_encrypted_response_alg` or `request_object_encryption_alg` is registered or sent. The session token cache (`MemorySessionTokenStore`) holds tokens in memory unencrypted; a shared store must keep them confidential itself. TLS is the platform's: Python's `ssl` module over OpenSSL.
+
+**Other cryptography:** PKCE `S256` (RFC 7636, `pkce.code_challenge_s256`); `state`, `nonce` and the PKCE verifier are 32 bytes from `secrets.token_bytes` (`pkce.random_token`); DPoP `ath` (SHA-256 of the access token) and `dpop_jkt` (RFC 7638 SHA-256 thumbprint of the DPoP key); replay cache of exchanged authorization codes keyed by their SHA-256 (`RelyingParty._remember_code`); `at_hash`/`c_hash` as in the table above; `state` compared in constant time.
 
 ## Embedded PEP
 
