@@ -7,6 +7,7 @@ import os
 
 from .discovery import DEFAULT_SCOPES, issuer_from_metadata_url, validate_provider_metadata
 from .errors import OidcError
+from .signer import SIGNING_ALGS
 
 AUTH_METHODS = ("client_secret_basic", "client_secret_post", "private_key_jwt")
 
@@ -52,6 +53,11 @@ def _secret_value(raw, base_dir, what):
 
 
 def _key_value(raw, base_dir, what):
+    if isinstance(raw, dict):  # a private JWK given as an object
+        return json.dumps(raw)
+    raw = str(raw)
+    if raw.lstrip().startswith("{"):  # an inline private JWK
+        return raw
     if raw.startswith("env:") or raw.startswith("file:") or "-----BEGIN" in raw:
         return _secret_value(raw, base_dir, what)
     return _read_path(raw, base_dir, what)
@@ -170,10 +176,21 @@ def apply_defaults(doc):
     else:
         out.pop("acrValues", None)
     if not doc.get("dpopKeyPem") and doc.get("dpopKey"):
-        if not isinstance(doc["dpopKey"], str) or "-----BEGIN" not in doc["dpopKey"]:
-            raise OidcError("config", "dpopKey must be a PEM private key when the client is created directly (a file path is read by resolve_config)")
-        out["dpopKeyPem"] = doc["dpopKey"]
+        dpop_key = doc["dpopKey"]
+        if isinstance(dpop_key, dict):
+            dpop_key = json.dumps(dpop_key)
+        if not isinstance(dpop_key, str) or not ("-----BEGIN" in dpop_key or dpop_key.lstrip().startswith("{")):
+            raise OidcError("config", "dpopKey must be a PEM private key or a private JWK when the client is created directly (a file path is read by resolve_config)")
+        out["dpopKeyPem"] = dpop_key
     out.pop("dpopKey", None)
+    for name in ("privateKeyAlg", "dpopAlg"):
+        value = doc.get(name)
+        if value is not None and (not isinstance(value, str) or (value not in SIGNING_ALGS and value != "Ed25519")):
+            raise OidcError("config", f"{name} must be one of {', '.join(SIGNING_ALGS)}, not {value}")
+    if doc.get("allowCbcJwe") is not None and not isinstance(doc.get("allowCbcJwe"), bool):
+        raise OidcError("config", "allowCbcJwe must be true or false")
+    if doc.get("encryptionKeys") is not None:
+        out["encryptionKeys"] = _encryption_keys(doc["encryptionKeys"], ".")
     out["redirectUri"] = check_redirect(doc.get("redirectUri"), "redirectUri")
     if doc.get("postLogoutRedirectUri"):
         out["postLogoutRedirectUri"] = check_redirect(doc["postLogoutRedirectUri"], "postLogoutRedirectUri")
@@ -183,6 +200,21 @@ def apply_defaults(doc):
     if "pep" in doc and doc.get("pep") is not None and not isinstance(doc.get("pep"), dict):
         raise OidcError("config", "pep must be an object")
     return out
+
+
+def _encryption_keys(raw, base_dir):
+    """encryptionKeys: a list of private JWKs, a JWK Set, or file:/env:/path naming a JWK Set file."""
+    if isinstance(raw, str):
+        text = raw if raw.lstrip().startswith("{") else _key_value(raw, base_dir, "encryptionKeys")
+        try:
+            raw = json.loads(text)
+        except Exception as err:
+            raise OidcError("config", f"encryptionKeys is not a JWK Set: {err}", cause=err) from err
+    if isinstance(raw, dict):
+        raw = raw.get("keys")
+    if not isinstance(raw, list) or not all(isinstance(jwk, dict) for jwk in raw):
+        raise OidcError("config", "encryptionKeys must be a list of private JWKs or a JWK Set")
+    return raw
 
 
 def resolve_config(raw, base_dir):
@@ -241,13 +273,13 @@ def resolve_config(raw, base_dir):
         raise OidcError("config", f"{method_raw} needs clientSecret")
     private_key_pem = None
     if doc.get("privateKey"):
-        private_key_pem = _key_value(str(doc["privateKey"]), base_dir, "the private key")
+        private_key_pem = _key_value(doc["privateKey"], base_dir, "the private key")
     if method_raw == "private_key_jwt" and not private_key_pem:
         raise OidcError("config", "private_key_jwt needs privateKey")
 
     dpop_key_pem = None
     if doc.get("dpopKey"):
-        dpop_key_pem = _key_value(str(doc["dpopKey"]), base_dir, "the DPoP key")
+        dpop_key_pem = _key_value(doc["dpopKey"], base_dir, "the DPoP key")
 
     tls_ca = _read_trust(doc.get("tlsCa"), base_dir)
     post_raw = doc.get("postLogoutRedirectUri")
@@ -282,7 +314,14 @@ def resolve_config(raw, base_dir):
         out["clientSecret"] = client_secret
     if private_key_pem:
         out["privateKeyPem"] = private_key_pem
-    out["privateKeyAlg"] = doc.get("privateKeyAlg") or "RS256"
+    if doc.get("privateKeyAlg"):
+        out["privateKeyAlg"] = doc["privateKeyAlg"]
+    if doc.get("dpopAlg"):
+        out["dpopAlg"] = doc["dpopAlg"]
+    if doc.get("encryptionKeys"):
+        out["encryptionKeys"] = _encryption_keys(doc["encryptionKeys"], base_dir)
+    if "allowCbcJwe" in doc:
+        out["allowCbcJwe"] = doc["allowCbcJwe"]
     out["tokenEndpointAuthMethod"] = method_raw
     out["redirectUri"] = redirect_uri
     if post_logout:
