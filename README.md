@@ -8,6 +8,11 @@ The license is MIT. A pull request merged into `main` publishes the package to P
 
 The embedded PEP stays on `develop` until [`iya-pep`](https://github.com/rcbj/iya-pep-python) is on PyPI. A merge of this work to `main` would publish `oidc-caep-risc` while that package is still missing, so it does not merge and it does not publish.
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## Usage
 
 ```python
