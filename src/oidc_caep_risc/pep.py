@@ -209,16 +209,21 @@ def _compare(iya_pep, thumb, jwk, refusal, what):
 
 
 def public_jwk(pem):
-    """The public JWK of a PEM private key (RSA, EC, or Ed25519), for a thumbprint."""
+    """The public JWK of a private key (PEM or private JWK), for a thumbprint."""
+    from .signer import load_signer
     try:
-        key = serialization.load_pem_private_key(pem.encode("utf-8"), password=None)
+        return public_jwk_of(load_signer(pem))
+    except OidcError:
+        raise
     except Exception as err:
         raise OidcError("config", f"the private key could not be read: {err}", cause=err) from err
-    return public_jwk_of(key)
 
 
 def public_jwk_of(key):
-    """The public JWK of a loaded private key (RSA, EC, or Ed25519), for a thumbprint."""
+    """The public JWK of a loaded private key (a signer.Signer, or RSA, EC, or Ed25519), for a thumbprint."""
+    from .signer import Signer
+    if isinstance(key, Signer):
+        return dict(key.public_jwk)
     if not isinstance(key, (rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey, ed25519.Ed25519PrivateKey)):
         raise OidcError("config", "the private key is not an RSA, EC, or Ed25519 key")
     public = key.public_key()

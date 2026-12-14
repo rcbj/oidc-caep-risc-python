@@ -12,7 +12,11 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 from .client_auth import apply_client_auth, load_signing_key
 from .config import apply_defaults, check_redirect, read_config_file
 from .discovery import discover_provider, id_token_algorithms
-from .dpop import DPOP_ALG, DPoPKey, is_nonce_challenge, load_dpop_key
+from .dpop import DPOP_ALG as DEFAULT_DPOP_ALG
+from .dpop import DPoPKey, is_nonce_challenge, load_dpop_key
+from .jwe import DecryptionKey, JweError
+from .jwe import decrypt as decrypt_jwe
+from .jwe import public_jwk as jwe_public_jwk
 from .errors import OidcError
 from .id_token import fetch_jwks, validate_id_token
 from .backchannel import send
@@ -67,8 +71,13 @@ class RelyingParty:
         self.config = config
         self.metadata = metadata
         if key is None and config.get("privateKeyPem"):
-            key = load_signing_key(config["privateKeyPem"], config.get("privateKeyAlg") or "RS256")
+            key = load_signing_key(config["privateKeyPem"], config.get("privateKeyAlg"))
+        elif key is not None and not isinstance(key, (bytes, bytearray)):
+            key = load_signing_key(key, config.get("privateKeyAlg"))
+        if key is not None and config.get("tokenEndpointAuthMethod") == "private_key_jwt":
+            _check_assertion_alg(key, config, metadata)
         self._key = key
+        self._decryption_keys = _decryption_keys(config)
         self._jwks = None
         self._jwks_lock = threading.Lock()
         self._algorithms = id_token_algorithms(
@@ -175,7 +184,7 @@ class RelyingParty:
         challenges = metadata.get("code_challenge_methods_supported")
         if challenges and "S256" not in challenges:
             raise OidcError("discovery", "the provider does not advertise PKCE S256")
-        key = load_signing_key(config["privateKeyPem"], config.get("privateKeyAlg") or "RS256") if config.get("privateKeyPem") else None
+        key = load_signing_key(config["privateKeyPem"], config.get("privateKeyAlg")) if config.get("privateKeyPem") else None
         return cls(config, metadata, key, session_store=session_store)
 
     def tls(self):
@@ -445,7 +454,8 @@ class RelyingParty:
         if answer["status"] != 200:
             raise OidcError("protocol", f"userinfo answered {answer['status']}")
         if "application/jwt" in answer["content_type"]:
-            claims = self._id_token(answer["body"].strip(), {"algorithms": self._algorithms, "userinfo": True})
+            signed = self._open(answer["body"].strip(), "userinfo")
+            claims = self._id_token(signed, {"algorithms": self._algorithms, "userinfo": True})
         else:
             try:
                 body = json.loads(answer["body"])
@@ -500,6 +510,33 @@ class RelyingParty:
             checks["jwks"] = self._keys(stale=checks["jwks"])
             return validate_id_token(token, checks)
 
+    def _open(self, token, what):
+        """A nested JWT's signed inner token. A token that is not a JWE is returned as it is.
+
+        The JWE is decrypted with the client's encryptionKeys; its plaintext must be a compact
+        JWS, which the caller then verifies as usual: an encrypted but unsigned token is refused.
+        """
+        if not isinstance(token, str) or token.count(".") != 4:
+            return token
+        if not self._decryption_keys:
+            raise OidcError("validation", f"{what} is encrypted (JWE) and this client has no encryptionKeys")
+        try:
+            _header, plaintext = decrypt_jwe(token, self._decryption_keys,
+                                             allow_cbc=self.config.get("allowCbcJwe") is True)
+        except JweError as err:
+            raise OidcError("validation", f"{what}: {err}", cause=err) from err
+        try:
+            inner = plaintext.decode("ascii").strip()
+        except UnicodeDecodeError:
+            inner = ""
+        if inner.count(".") != 2 or not all(inner.split(".")[:2]) or not inner.split(".")[2]:
+            raise OidcError("validation", f"{what} is encrypted but not signed; an unsigned token is refused")
+        return inner
+
+    def encryption_jwks(self):
+        """The public JWK Set of this client's encryptionKeys, to register with the provider."""
+        return {"keys": [jwe_public_jwk(key.jwk) for key in self._decryption_keys]}
+
     def _keys(self, stale=None):
         """The provider's JWKS, fetched once and shared. With stale, the set a
         signature failed against is replaced; callers that failed against the
@@ -528,7 +565,9 @@ class RelyingParty:
             raise OidcError("protocol", f"this client sent no DPoP proof and the token response token_type is {token_type}, not Bearer")
         out = {"access_token": access, "token_type": token_type}
         if isinstance(parsed.get("id_token"), str):
-            out["id_token"] = parsed["id_token"]
+            # An encrypted ID token is opened here; the signed ID token inside is what is
+            # validated, kept and sent as id_token_hint (OpenID Connect RP-Initiated Logout 2).
+            out["id_token"] = self._open(parsed["id_token"], "the ID token")
         if isinstance(parsed.get("refresh_token"), str):
             out["refresh_token"] = parsed["refresh_token"]
         if isinstance(parsed.get("expires_in"), (int, float)) and not isinstance(parsed.get("expires_in"), bool):
@@ -639,20 +678,45 @@ def _par_decision(mode, metadata):
     return True
 
 
+def _check_assertion_alg(key, config, metadata):
+    """The client assertion's alg must be one the provider advertises, when it advertises a list."""
+    alg = "EdDSA" if config.get("privateKeyAlg") == "Ed25519" else (config.get("privateKeyAlg") or key.alg)
+    advertised = metadata.get("token_endpoint_auth_signing_alg_values_supported")
+    if isinstance(advertised, list) and advertised and alg not in [str(item) for item in advertised]:
+        raise OidcError("discovery", f"the provider does not advertise {alg} for client assertions "
+                                     f"(token_endpoint_auth_signing_alg_values_supported: {', '.join(map(str, advertised))})")
+
+
+def _decryption_keys(config):
+    """The client's JWE decryption keys from encryptionKeys (private JWKs)."""
+    raw = config.get("encryptionKeys")
+    if not raw:
+        return []
+    out = []
+    for jwk in raw:
+        try:
+            out.append(DecryptionKey(jwk))
+        except ValueError as err:
+            raise OidcError("config", f"encryptionKeys: {err}", cause=err) from err
+    return out
+
+
 def _dpop_key(config, metadata):
-    """The DPoP key, or None. auto uses DPoP when the provider advertises ES256 for it."""
+    """The DPoP key, or None. auto uses DPoP when the provider advertises the key's algorithm for it."""
     mode = config["dpop"]
-    supplied = load_dpop_key(config["dpopKeyPem"]) if config.get("dpopKeyPem") else None
+    alg = config.get("dpopAlg")
+    supplied = load_dpop_key(config["dpopKeyPem"], alg) if config.get("dpopKeyPem") else None
     if mode == "never":
         return None
+    chosen = supplied.alg if supplied is not None else (alg or DEFAULT_DPOP_ALG)
     advertised = [str(item) for item in (metadata.get("dpop_signing_alg_values_supported") or [])]
-    if DPOP_ALG not in advertised:
+    if chosen not in advertised:
         if mode == "always":
             if not advertised:
                 raise OidcError("discovery", "dpop is always, and the provider does not advertise dpop_signing_alg_values_supported")
-            raise OidcError("discovery", f"dpop is always, and the provider does not advertise {DPOP_ALG} for DPoP ({', '.join(advertised)})")
+            raise OidcError("discovery", f"dpop is always, and the provider does not advertise {chosen} for DPoP ({', '.join(advertised)})")
         return None
-    return DPoPKey(supplied)
+    return DPoPKey(supplied, None if supplied is not None else alg)
 
 
 def _acr_string(value):

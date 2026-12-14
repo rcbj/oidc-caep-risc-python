@@ -6,11 +6,12 @@ from urllib.parse import urlsplit
 
 from .backchannel import send
 from .errors import OidcError
+from .sigalgs import JWS_ALGS
 
-# Asymmetric JWS algorithms this client verifies. HMAC algorithms are accepted only when named explicitly.
-ASYMMETRIC_JWS_ALGS = (
-    "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA", "Ed25519",
-)
+# Asymmetric JWS algorithms this client verifies: RS/PS/ES 256/384/512, ES256K, EdDSA (Ed25519 and
+# Ed448), Ed25519, ML-DSA-44/65/87, SLH-DSA-SHA2-128s, SLH-DSA-SHAKE-128s and the composite ML-DSA
+# algorithms. HMAC algorithms are accepted only when named explicitly.
+ASYMMETRIC_JWS_ALGS = tuple(JWS_ALGS)
 
 # The scopes the demo and RelyingParty ask for unless the configuration names others.
 DEFAULT_SCOPES = "openid profile email offline_access ssf.read ssf.manage"
@@ -68,6 +69,9 @@ def validate_provider_metadata(raw, expected_issuer=None):
     for key in (
         "token_endpoint_auth_methods_supported", "code_challenge_methods_supported", "scopes_supported",
         "grant_types_supported", "dpop_signing_alg_values_supported",
+        "token_endpoint_auth_signing_alg_values_supported",
+        "id_token_encryption_alg_values_supported", "id_token_encryption_enc_values_supported",
+        "userinfo_encryption_alg_values_supported", "userinfo_encryption_enc_values_supported",
     ):
         if key in raw and raw[key] is not None:
             if not isinstance(raw[key], list):

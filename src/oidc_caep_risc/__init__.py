@@ -19,6 +19,8 @@ from .discovery import (
 )
 from .dpop import DPoPKey
 from .errors import OidcError
+from .jwe import JweError
+from .jwe import generate_key as generate_encryption_key
 from .id_token import hash_claim, validate_id_token
 from .pkce import code_challenge_s256, random_token
 from .relying_party import RelyingParty
@@ -36,6 +38,8 @@ from .ssf import (
 )
 
 __all__ = [
+    "JweError",
+    "generate_encryption_key",
     "ASYMMETRIC_JWS_ALGS",
     "CAEP_EVENTS",
     "DEFAULT_ENDING_EVENTS",

@@ -13,6 +13,10 @@ def usage():
 
 Usage
   oidc-caep-risc check --config <file>   read the file and print the client, without its secret
+  oidc-caep-risc generate-encryption-keys --out <file> [--alg <alg>]...
+                                          write new private JWE decryption keys (a JWK Set, mode 0600)
+                                          for encryptionKeys and print the public JWK Set to register;
+                                          default --alg RSA-OAEP-256 and ECDH-ES
   oidc-caep-risc help
 
 The library is RelyingParty, imported from oidc_caep_risc."""
@@ -24,6 +28,8 @@ def main(argv=None):
     if command in ("help", "--help", "-h"):
         print(usage())
         return 0
+    if command == "generate-encryption-keys":
+        return _generate_encryption_keys(argv[1:])
     if command != "check":
         print(f"unknown command {command}\n{usage()}", file=sys.stderr)
         return 1
@@ -52,6 +58,41 @@ def main(argv=None):
     print(f"id token:   {config.get('idTokenSignedResponseAlg') or ', '.join(config['idTokenSigningAlgs'])}")
     print(f"tls ca:     {'present' if config.get('tlsCa') else 'absent'}")
     print(f"ssf:        {(config.get('ssf') or {}).get('transmitter') or 'not configured'}")
+    return 0
+
+
+def _generate_encryption_keys(args):
+    import json
+    import os
+
+    from .jwe import KEY_MANAGEMENT_ALGS, generate_key, public_jwk
+
+    algs, out, index = [], None, 0
+    while index < len(args):
+        if args[index] in ("--alg", "--out") and index + 1 < len(args):
+            if args[index] == "--alg":
+                algs.append(args[index + 1])
+            else:
+                out = args[index + 1]
+            index += 2
+            continue
+        print(f"unknown argument {args[index]}\n{usage()}", file=sys.stderr)
+        return 1
+    if not out:
+        print(f"generate-encryption-keys needs --out <file>\n{usage()}", file=sys.stderr)
+        return 1
+    if os.path.exists(out):
+        print(f"{out} exists; it is left alone", file=sys.stderr)
+        return 1
+    for alg in algs:
+        if alg not in KEY_MANAGEMENT_ALGS:
+            print(f"--alg {alg} is not one of {', '.join(KEY_MANAGEMENT_ALGS)}", file=sys.stderr)
+            return 1
+    keys = [generate_key(alg) for alg in (algs or ["RSA-OAEP-256", "ECDH-ES"])]
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"keys": keys}, indent=2) + "\n")
+    print(json.dumps({"keys": [public_jwk(key) for key in keys]}, indent=2))
     return 0
 
 

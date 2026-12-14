@@ -1,6 +1,6 @@
 # oidc-caep-risc
 
-A confidential OpenID Connect relying party for a traditional Python application, and a CAEP and RISC receiver on one Shared Signals poll stream. Authorization Code with PKCE (S256) is required. Client authentication is `client_secret_basic`, `client_secret_post`, or `private_key_jwt`. A public client (`tokenEndpointAuthMethod` `"none"`) is refused. The only cryptographic dependency is `cryptography`.
+A confidential OpenID Connect relying party for a traditional Python application, and a CAEP and RISC receiver on one Shared Signals poll stream. Authorization Code with PKCE (S256) is required. Client authentication is `client_secret_basic`, `client_secret_post`, or `private_key_jwt`. A public client (`tokenEndpointAuthMethod` `"none"`) is refused. The cryptographic dependencies are `cryptography` and `pqcrypto`.
 
 JSON configuration keys are the same names the Node library `oidc-caep-risc-nodejs` reads. `signals` omitted or `true` keeps CAEP and RISC on. `signals: false` does not start the receiver, does not require transmitter metadata, and drops `ssf.read` and `ssf.manage` from the scope list after the default scopes are applied. `DEFAULT_SCOPES` still names those two scopes. The shipped demo leaves `signals` on (the key is omitted).
 
@@ -28,10 +28,14 @@ The JSON keys are the same in all seven `oidc-caep-risc` libraries. The same def
 | Key | Default | Meaning |
 |---|---|---|
 | `par` | `auto` | Pushed authorization requests (RFC 9126). `auto` pushes when the provider has a PAR endpoint, `always` fails at creation without one, `never` does not push. When discovery says `require_pushed_authorization_requests: true`, `never` fails at creation and `auto` always pushes. |
-| `dpop` | `auto` | DPoP (RFC 9449). `auto` uses DPoP when the provider advertises ES256 in `dpop_signing_alg_values_supported`; `always` fails at creation when it does not; `never` sends no proofs. |
-| `dpopKey` | none | A PEM P-256 private key (or `file:`, `env:`, a path) for an application that runs several processes. Without it the client generates an ES256 key pair when it is created and holds it in memory only. |
+| `dpop` | `auto` | DPoP (RFC 9449). `auto` uses DPoP when the provider advertises the DPoP key's algorithm (`dpopAlg`, default ES256) in `dpop_signing_alg_values_supported`; `always` fails at creation when it does not; `never` sends no proofs. |
+| `privateKeyAlg` | the key's: `RS256` for RSA, the curve's `ES*` for EC, `EdDSA`, an AKP key's `alg` | The `private_key_jwt` client assertion's algorithm, checked against the key and against the provider's `token_endpoint_auth_signing_alg_values_supported` when it lists any; see [Signed by the library](docs/algorithms.md#signed-by-the-library). `Ed25519` is read as `EdDSA` on an Ed25519 key. |
+| `dpopKey` | none | A private key for DPoP proofs (PKCS#8 PEM or a private JWK, `file:`, `env:`, a path) for an application that runs several processes. Without it the client generates a key for `dpopAlg` when it is created and holds it in memory only. |
+| `dpopAlg` | `ES256`, or `dpopKey`'s | The DPoP proof algorithm; any in [Signed by the library](docs/algorithms.md#signed-by-the-library) except EdDSA on Ed448 (rcbj/iya-sts#2708). It must be in the provider's `dpop_signing_alg_values_supported`. |
+| `encryptionKeys` | none | Private JWE decryption keys: a list of private JWKs, a JWK Set, or `file:`/`env:`/a path naming a JWK Set file. Needed when the client registered `id_token_encrypted_response_alg` or `userinfo_encrypted_response_alg`; see [Encryption algorithms](docs/algorithms.md#encryption-algorithms). `oidc-caep-risc generate-encryption-keys` makes them. |
+| `allowCbcJwe` | `false` | Accept `A128CBC-HS256`, `A192CBC-HS384` and `A256CBC-HS512` content encryption (iya-sts's `crypto.allowCbcJwe`). Off: only AES-GCM is opened. |
 | `acrValues` | none | `acr_values` for every authorization request (a string or a list). `authorize(acr_values=...)` overrides it. When either names values, the ID token from the code exchange must carry `acr`, and it must be one of them. The refresh path does not re-check `acr`. |
-| `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithm allow-list. Only algorithms the provider also advertises remain, and none left fails at creation. `none` is never accepted. An HMAC algorithm (`HS256`, `HS384`, `HS512`) is accepted only when named here. |
+| `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithm allow-list, from [Signature algorithms](docs/algorithms.md#signature-algorithms). Only algorithms the provider also advertises remain, and none left fails at creation. `none` is never accepted. An HMAC algorithm (`HS256`, `HS384`, `HS512`) is accepted only when named here, and the client secret must then be at least the hash's size (see [Signature algorithms](docs/algorithms.md#signature-algorithms)); a client registered with a shorter secret must be given a new one. |
 | `idTokenSignedResponseAlg` | none | One pinned algorithm. It replaces the list and must be advertised. |
 | `requireIdTokenTypAndAtHash` | `true` | The ID token header must carry `typ` `JWT` or `application/jwt` (case-insensitive), and when the token response carries an access token the ID token must carry a matching `at_hash`. `false` checks both only when present. |
 | `clockToleranceSec` | `30` | Skew allowed on `exp`, `nbf` and `iat`. An `iat` more than this in the future is refused. |
@@ -59,6 +63,10 @@ rp.forget_session(sid)                                 # sign-out
 ```
 
 `access_token_for` returns the cached access token while it has more than 30 seconds left; otherwise it refreshes with the refresh token (with a DPoP proof when DPoP is in use) and updates the cache. A failed refresh, or an expired token with no refresh token, removes the entry and raises `OidcError`. The default store is `MemorySessionTokenStore`. Pass `session_store=` to `create` or `from_file` with a `SessionTokenStore` (`get`, `set`, `delete`; JSON-serializable entries) to share entries across processes. The entries hold tokens; a shared store must keep them confidential.
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
 
 ## Embedded PEP
 
@@ -110,6 +118,7 @@ What the library, the demo, and the scripts use. Paths are relative to `demo/`. 
 | Client secret | `clientSecret` → `generated/client-secret` (0600), written by the install script, mounted into the demo, never in the image | `client_secret_basic` or `client_secret_post` at the token endpoint |
 | `private_key_jwt` key | `privateKey`, when that method is configured | Signing the client assertion. The PEP must not use this key |
 | DPoP key | `dpopKey`, or a key the process generates and keeps in memory | DPoP proofs. The PEP must not use this key |
+| JWE decryption keys | `encryptionKeys` (from `oidc-caep-risc generate-encryption-keys`) | Opening encrypted ID Tokens and UserInfo. Their public halves are registered in the client's `jwks` |
 | Test user's password | `OIDC_DEMO_USER_PASSWORD`, or `generated/oidc-demo-user.password` (0600) when the install script generates one | Signing in. Only the path is printed |
 | Session cookie key | Memory of the demo process | The `oidc_session` cookie |
 

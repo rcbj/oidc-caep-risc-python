@@ -179,8 +179,12 @@ def test_dpop_key_from_pem(stub):
         resolved = resolve_config(_minimal(stub, dpopKey="dpop.pem"), directory)
         assert RelyingParty.create(resolved).dpop.thumbprint == rp.dpop.thumbprint
     _other, p384 = _ec_pem(ec.SECP384R1())
-    with pytest.raises(OidcError, match="P-256"):
-        RelyingParty.create(_minimal(stub, dpopKey=p384))
+    # A P-384 key signs ES384; a provider that advertises only ES256 for DPoP refuses it.
+    with pytest.raises(OidcError, match="does not advertise ES384 for DPoP"):
+        RelyingParty.create(_minimal(stub, dpopKey=p384, dpop="always"))
+    stub["dpop_algs"] = ["ES256", "ES384"]
+    assert RelyingParty.create(_minimal(stub, dpopKey=p384)).dpop.alg == "ES384"
+    stub["dpop_algs"] = ["ES256"]
     with pytest.raises(OidcError, match="dpopKey"):
         RelyingParty.create(_minimal(stub, dpopKey="dpop.pem"))
     # Two clients without dpopKey hold different in-memory keys.
@@ -362,6 +366,30 @@ def test_symmetric_only_when_named():
     with pytest.raises(OidcError, match="HS256"):
         validate_id_token(token, {**checks, "algorithms": ["RS256"]})
     assert validate_id_token(token, {**checks, "algorithms": ["HS256"]})["sub"] == "u"
+
+
+def _hmac_id_token(alg, secret: bytes) -> str:
+    now = int(time.time())
+    header = b64url_encode(json.dumps({"alg": alg, "typ": "JWT"}).encode())
+    body = b64url_encode(json.dumps({"iss": "https://op", "aud": CLIENT, "sub": "u", "exp": now + 60, "iat": now}).encode())
+    return f"{header}.{body}.{b64url_encode(sign_jws(secret, alg, f'{header}.{body}'.encode()))}"
+
+
+@pytest.mark.parametrize("alg,size", [("HS256", 32), ("HS384", 48), ("HS512", 64)])
+def test_hmac_secret_must_be_at_least_the_hash_size(alg, size):
+    # RFC 7518 section 3.2: a secret one octet short is refused before any MAC is computed,
+    # even when the token was signed with that very secret; exactly the hash's size verifies.
+    checks = {"issuer": "https://op", "clientId": CLIENT, "requireTyp": True, "algorithms": [alg]}
+    short = "s" * (size - 1)
+    with pytest.raises(OidcError, match=rf"the client secret is {size - 1} octets; {alg} needs at least {size} \(RFC 7518 section 3.2\)") as refused:
+        validate_id_token(_hmac_id_token(alg, short.encode()), {**checks, "clientSecret": short})
+    assert refused.value.code == "signature"
+    exact = "s" * size
+    assert validate_id_token(_hmac_id_token(alg, exact.encode()), {**checks, "clientSecret": exact})["sub"] == "u"
+    # Octets, not characters: 16 two-octet characters are 32 octets.
+    if alg == "HS256":
+        wide = "\u00e9" * 16
+        assert validate_id_token(_hmac_id_token(alg, wide.encode()), {**checks, "clientSecret": wide})["sub"] == "u"
 
 
 # 5. typ and at_hash

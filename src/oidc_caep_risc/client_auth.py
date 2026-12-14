@@ -18,7 +18,7 @@ def form_encode(value):
     return quote(str(value), safe="-_.!~*'()").replace("%20", "+")
 
 
-def load_signing_key(pem, alg):
+def load_signing_key(pem, alg=None):
     return load_private_key(pem, alg)
 
 
@@ -47,7 +47,9 @@ def apply_client_auth(config, key, body, headers, audience):
     if key is None:
         raise OidcError("config", "private_key_jwt has no signing key")
     now = int(time.time())
-    alg = config.get("privateKeyAlg") or "RS256"
+    alg = config.get("privateKeyAlg") or getattr(key, "alg", None) or "RS256"
+    if alg == "Ed25519":  # the RFC 9864 name; iya-sts takes only EdDSA in JOSE
+        alg = "EdDSA"
     assertion = _compact(
         {"alg": alg, "typ": "JWT"},
         {"iss": client_id, "sub": client_id, "aud": audience, "jti": str(uuid.uuid4()), "iat": now, "exp": now + 60},

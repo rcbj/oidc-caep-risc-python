@@ -1,6 +1,10 @@
 # SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 # SPDX-License-Identifier: MIT
-"""JWS key import and verify/sign. HMAC is only used when an ID token names it."""
+"""JWS key import and verify/sign. HMAC is only used when an ID token names it.
+
+Verification of every asymmetric algorithm goes through sigalgs. Signing (client assertions,
+DPoP) goes through signer: every algorithm iya-sts accepts from a client (signer.SIGNING_ALGS).
+"""
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -9,6 +13,8 @@ from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 from .b64 import b64url_decode
 from .errors import OidcError
+from .sigalgs import JWS_ALGS, JwsKey, jws_key
+from .signer import SIGNING_ALGS, Signer, load_signer
 
 _HASHES = {
     "sha256": hashes.SHA256(),
@@ -36,6 +42,8 @@ _ALG = {
     "HS384": ("oct", "sha384", "hmac"),
     "HS512": ("oct", "sha512", "hmac"),
 }
+# Verify-only algorithms (ES256K, ML-DSA, SLH-DSA, composite ML-DSA): sigalgs verifies them.
+_ALG.update({alg: (kty, None, "sigalgs") for alg, kty in JWS_ALGS.items() if alg not in _ALG})
 
 
 def alg_spec(alg):
@@ -47,8 +55,21 @@ def _uint(value):
     return int.from_bytes(raw, "big")
 
 
-def public_key_from_jwk(jwk):
-    """A public key object from a JWK. The caller has already filtered kty."""
+def public_key_from_jwk(jwk, alg=None):
+    """A public key object from a JWK. The caller has already filtered kty.
+
+    With alg, the key is bound to that algorithm (sigalgs): its type, curve and, for an AKP key,
+    alg must fit, and EdDSA runs the curve the key's crv names (Ed25519 or Ed448).
+    """
+    if alg is not None and alg in JWS_ALGS:
+        try:
+            return jws_key(jwk, alg)
+        except Exception as err:
+            raise OidcError(
+                "signature",
+                f"the transmitter's key {jwk.get('kid') or ''} cannot be read: {err}",
+                cause=err,
+            ) from err
     try:
         kty = jwk.get("kty")
         if kty == "RSA":
@@ -76,26 +97,30 @@ def public_key_from_jwk(jwk):
     raise OidcError("signature", f"the key type {jwk.get('kty')} cannot be read")
 
 
-def load_private_key(pem, alg):
-    """Loads a PKCS#8 PEM for private_key_jwt. A key that does not match alg fails here."""
-    spec = _ALG.get(alg)
-    try:
-        key = serialization.load_pem_private_key(pem.encode("utf-8"), password=None)
-    except Exception as err:
-        raise OidcError("config", f"the private key could not be read as {alg}: {err}", cause=err) from err
-    if spec is None:
-        raise OidcError("config", f"the private key could not be read as {alg}: unsupported algorithm")
-    ok = False
-    if spec[0] == "RSA" and isinstance(key, rsa.RSAPrivateKey):
-        ok = True
-    elif spec[0] == "EC" and isinstance(key, ec.EllipticCurvePrivateKey):
-        curve = {ec.SECP256R1: "ES256", ec.SECP384R1: "ES384", ec.SECP521R1: "ES512"}.get(type(key.curve))
-        ok = curve == alg
-    elif spec[0] == "OKP" and isinstance(key, ed25519.Ed25519PrivateKey):
-        ok = True
-    if not ok:
-        raise OidcError("config", f"the private key could not be read as {alg}: key type does not match {alg}")
-    return key
+def load_private_key(pem, alg=None, what="privateKey"):
+    """A Signer for a PKCS#8 PEM or a private JWK (dict or JSON text) for private_key_jwt or DPoP.
+
+    alg, when given, must be one the key signs (RSA: RS*/PS*; EC: its curve's ES*; Ed25519 and
+    Ed448: EdDSA; AKP: its alg). "Ed25519" (the RFC 9864 name) is read as EdDSA on an Ed25519
+    key: iya-sts refuses the fully specified names in JOSE. RSA keys under 2048 bits, curves
+    other than P-256, P-384, P-521 and secp256k1, and X25519/X448 keys are refused.
+    """
+    if isinstance(pem, Signer):
+        signer = pem
+    else:
+        wanted = "EdDSA" if alg == "Ed25519" else alg
+        try:
+            signer = load_signer(pem, wanted)
+        except ValueError as err:
+            raise OidcError("config", f"{what} cannot sign{' ' + alg if alg else ''}: {err}", cause=err) from err
+    if alg == "Ed25519" and signer.public_jwk.get("crv") != "Ed25519":
+        raise OidcError("config", f"{what} cannot sign Ed25519: the key is not an Ed25519 key")
+    if alg and alg != "Ed25519":
+        try:
+            signer = signer.with_alg(alg)
+        except ValueError as err:
+            raise OidcError("config", f"{what} cannot sign {alg}: {err}", cause=err) from err
+    return signer
 
 
 def _rsa_pad(kind, name):
@@ -110,6 +135,11 @@ def _ec_size(key):
 
 
 def sign_jws(key, alg, signing_input):
+    if isinstance(key, Signer):
+        try:
+            return key.with_alg("EdDSA" if alg == "Ed25519" else alg).sign(signing_input)
+        except Exception as err:
+            raise OidcError("protocol", f"the JWS could not be signed with {alg}: {err}", cause=err) from err
     spec = _ALG[alg]
     try:
         if spec[2] == "hmac":
@@ -137,6 +167,10 @@ def verify_signature(key, alg, signing_input, signature):
     """True when signature matches. A malformed signature is a miss, not an exception."""
     spec = _ALG.get(alg)
     if spec is None or key is None:
+        return False
+    if isinstance(key, JwsKey):
+        return key.alg == alg and key.verify(signing_input, signature)
+    if spec[2] == "sigalgs":
         return False
     try:
         if spec[2] == "hmac":

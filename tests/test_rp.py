@@ -21,7 +21,7 @@ from oidc_caep_risc.b64 import b64url_encode
 from oidc_caep_risc.keys import verify_signature
 
 CLIENT = "oidc-caep-risc-python-demo"
-SECRET = "test-secret"
+SECRET = "test-secret-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"  # 64 octets: long enough for HS512 (RFC 7518 section 3.2)
 SCOPES = "openid profile email offline_access ssf.read ssf.manage"
 
 _PRIVATE = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -78,27 +78,48 @@ def _client_ok(assertion, audience):
     return payload.get("iss") == CLIENT and payload.get("sub") == CLIENT and audience in audiences
 
 
+def _client_ok_any(assertion, audience, jwks, seen):
+    """A private_key_jwt assertion of any asymmetric algorithm, verified with the library's verifier."""
+    from oidc_caep_risc.sigalgs import jws_key
+    parts = assertion.split(".")
+    if len(parts) != 3:
+        return False
+    header = _b64json(parts[0])
+    payload = _b64json(parts[1])
+    signature = base64.urlsafe_b64decode(parts[2] + "=" * (-len(parts[2]) % 4))
+    seen.append(header.get("alg"))
+    for jwk in jwks:
+        try:
+            if jws_key(jwk, header.get("alg")).verify(f"{parts[0]}.{parts[1]}".encode("ascii"), signature):
+                break
+        except Exception:
+            continue
+    else:
+        return False
+    aud = payload.get("aud")
+    audiences = aud if isinstance(aud, list) else [aud]
+    return payload.get("iss") == CLIENT and payload.get("sub") == CLIENT and audience in audiences
+
+
 def _b64json(part):
     return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
 
 
 def check_proof(header, method, url, access_token=None):
     """Verifies a DPoP proof the way an RFC 9449 server does, and returns header, payload, jkt."""
-    from cryptography.hazmat.primitives.asymmetric import ec
+    from oidc_caep_risc.sigalgs import jws_key
+    from oidc_caep_risc.signer import jwk_thumbprint
     parts = header.split(".")
     assert len(parts) == 3, "not a compact JWS"
     head = _b64json(parts[0])
     payload = _b64json(parts[1])
     assert head.get("typ") == "dpop+jwt", f"typ {head.get('typ')}"
-    assert head.get("alg") == "ES256", f"alg {head.get('alg')}"
+    alg = head.get("alg")
+    assert alg in stub_dpop_algs(), f"alg {alg}"
     jwk = head.get("jwk") or {}
-    assert jwk.get("kty") == "EC" and jwk.get("crv") == "P-256", "jwk"
-    assert "d" not in jwk, "the jwk header carries the private key"
-    x = int.from_bytes(base64.urlsafe_b64decode(jwk["x"] + "=="), "big")
-    y = int.from_bytes(base64.urlsafe_b64decode(jwk["y"] + "=="), "big")
-    key = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
+    assert not {"d", "p", "q", "dp", "dq", "qi", "k", "priv"} & set(jwk), "the jwk header carries the private key"
     signature = base64.urlsafe_b64decode(parts[2] + "=" * (-len(parts[2]) % 4))
-    assert verify_signature(key, "ES256", f"{parts[0]}.{parts[1]}".encode("ascii"), signature), "signature"
+    assert jws_key(jwk, alg).verify(f"{parts[0]}.{parts[1]}".encode("ascii"), signature), "signature"
     assert payload.get("htm") == method, f"htm {payload.get('htm')}"
     assert payload.get("htu") == url, f"htu {payload.get('htu')} is not {url}"
     assert isinstance(payload.get("jti"), str) and payload["jti"], "jti"
@@ -108,9 +129,15 @@ def check_proof(header, method, url, access_token=None):
         assert payload.get("ath") == ath, "ath"
     else:
         assert "ath" not in payload, "ath on a token request"
-    canonical = json.dumps({k: jwk[k] for k in ("crv", "kty", "x", "y")}, separators=(",", ":"), sort_keys=True)
-    jkt = b64url_encode(hashlib.sha256(canonical.encode()).digest())
-    return {"header": head, "payload": payload, "jkt": jkt}
+    return {"header": head, "payload": payload, "jkt": jwk_thumbprint(jwk)}
+
+
+_DPOP_CHECK_ALGS = {"algs": ("ES256",)}
+
+
+def stub_dpop_algs():
+    """The DPoP algorithms check_proof accepts: ES256 unless a test widens it."""
+    return _DPOP_CHECK_ALGS["algs"]
 
 
 class _Provider(ThreadingHTTPServer):
@@ -138,6 +165,13 @@ def _start_provider():
         "expires_in": 300,
         "token_type": None,
         "refresh_fails": False,
+        # Outbound: a callable that encrypts the ID token and UserInfo JWT to the client, and
+        # the client's public JWKs that verify a private_key_jwt assertion of any algorithm.
+        "encrypt": None,
+        "userinfo_jwt": False,
+        "client_jwks": None,
+        "assertion_algs": None,
+        "assertions": [],
         "seen": [],
         # Requests per path, for the single-flight tests.
         "hits": {},
@@ -170,6 +204,8 @@ def _start_provider():
             doc["require_pushed_authorization_requests"] = True
         if stub["dpop_algs"] is not None:
             doc["dpop_signing_alg_values_supported"] = list(stub["dpop_algs"])
+        if stub["assertion_algs"] is not None:
+            doc["token_endpoint_auth_signing_alg_values_supported"] = list(stub["assertion_algs"])
         return doc
 
     def token_for(row, proof=None):
@@ -194,6 +230,8 @@ def _start_provider():
         if stub["acr"] is not None:
             payload["acr"] = stub["acr"]
         token = _id_token(payload, stub["corrupt"], typ=stub["typ"])
+        if stub["encrypt"] is not None:
+            token = stub["encrypt"](token)
         refresh[refresh_token] = row
         access[access_token] = {**payload, "_jkt": proof["jkt"] if proof else None}
         stub["aud"] = CLIENT
@@ -249,6 +287,8 @@ def _start_provider():
             assertion = (params.get("client_assertion") or [""])[0]
             if not assertion:
                 return False
+            if stub["client_jwks"] is not None:
+                return _client_ok_any(assertion, stub["url"], stub["client_jwks"], stub["assertions"])
             return _client_ok(assertion, stub["url"])
 
         def _handle(self):
@@ -284,7 +324,21 @@ def _start_provider():
                         })
                 elif scheme != "Bearer":
                     return self._json(401, {"error": "invalid_token"})
-                return self._json(200, {key: value for key, value in claims.items() if not key.startswith("_")})
+                body = {key: value for key, value in claims.items() if not key.startswith("_")}
+                if stub["userinfo_jwt"]:
+                    now = int(time.time())
+                    jwt = _id_token({"iss": stub["url"], "aud": CLIENT, "sub": body["sub"], "email": body.get("email"),
+                                     "iat": now, "exp": now + 300})
+                    if stub["encrypt"] is not None:
+                        jwt = stub["encrypt"](jwt)
+                    raw = jwt.encode()
+                    self.send_response(200)
+                    self.send_header("content-type", "application/jwt")
+                    self.send_header("content-length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return None
+                return self._json(200, body)
             if path == "/par" and self.command == "POST":
                 if not self._authorized(text):
                     return self._json(401, {"error": "invalid_client"})
