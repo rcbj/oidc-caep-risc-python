@@ -140,7 +140,7 @@ def test_protected_pages_follow_the_decision():
             "expires": time.time() + 600,
             "login": {"subject": "opaque-sub", "preferred_username": "other", "claims": {"sub": "opaque-sub"}},
         }
-        cookie = "oidc_session=sid"
+        cookie = "oidc_caep_risc_python_sid=sid"
         status, body = _open(port, "/orders/42", cookie=cookie)
         assert status == 403 and "No decision could be asked for." in body
         assert party.seen is None

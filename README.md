@@ -120,7 +120,7 @@ What the library, the demo, and the scripts use. Paths are relative to `demo/`. 
 | DPoP key | `dpopKey`, or a key the process generates and keeps in memory | DPoP proofs. The PEP must not use this key |
 | JWE decryption keys | `encryptionKeys` (from `oidc-caep-risc generate-encryption-keys`) | Opening encrypted ID Tokens and UserInfo. Their public halves are registered in the client's `jwks` |
 | Test user's password | `OIDC_DEMO_USER_PASSWORD`, or `generated/oidc-demo-user.password` (0600) when the install script generates one | Signing in. Only the path is printed |
-| Session cookie key | Memory of the demo process | The `oidc_session` cookie |
+| Session cookie key | Memory of the demo process | The `oidc_caep_risc_python_sid` cookie |
 
 ### The embedded PEP's credentials
 
@@ -162,7 +162,7 @@ A certificate iya-sts issues chains to its Service Root, which the product trust
 | `docs/remote-pep.md` | The embedded PEP: modes, configuration, decisions, events, credentials. |
 | `tests` | pytest. `test_pep.py` and `test_demo_pages.py` wire the PEP without the engine. `test_authzen.py` decides `tests/authzen_cases.json` when `iya_pep.Pep` is installed. |
 | `demo` | `demo/app.py`, a stdlib `http.server` application. Config is `demo/oidc.json`. |
-| `scripts/configure_iya_sts.py` | Registers the confidential client on iya-sts and creates the test user `oidc-demo-user`. `--pep` also sets up the embedded PEP. A generated client secret goes to the file `secretFile` names, and a generated password to `demo/generated/oidc-demo-user.password`, each mode 0600; the script prints neither. Loopback redirects follow the running container's `PORT`, then the shell `PORT`. |
+| `scripts/configure_iya_sts.py` | Registers the confidential client on iya-sts and creates the test user `oidc-demo-user`. `--pep` also sets up the embedded PEP. A generated client secret goes to the file `secretFile` names, and a generated password to `demo/generated/oidc-demo-user.password`, each mode 0600; the script prints neither. Loopback redirects follow the running container's `PORT`, then the shell `PORT`. Each `/admin-api` operation the index (`GET /admin-api`) marks for a transaction (`roles/add-member`, `users/set-password`) is sent with an `Iya-Transaction-ID`, created just before with the script's own token and used once, so the script runs against a product-mode iya-sts (`transactions.enforce` on). An iya-sts that cannot create one for a program (before rcbj/iya-sts#2761) gets the call without it; if that call is then refused with `transaction_required`, the script stops and says to run a newer iya-sts or set the realm's `transactions.enforce` to `warn`. The identifier is never printed. Run again against a registered application, it adds the list values through `applications/add` and sets the single-valued `oauthIdTokenSignedResponseAlg` through `applications/set`. |
 | `scripts/live_iya_sts.py` | The live half. `--pep`, `--ui`, and `--authzen` are the PEP runs. |
 | `scripts/live_ui.py`, `scripts/ui_browser.py` | Playwright: the allowed user gets 200, the denied user 403 on the attribute page. |
 | `scripts/live_authzen.py` | Central and local must agree on the AuthZEN table. |

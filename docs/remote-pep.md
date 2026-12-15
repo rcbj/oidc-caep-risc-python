@@ -171,7 +171,7 @@ iya-pep signs an assertion with that key and uses the resulting DPoP-bound token
 
 ### Install-time only
 
-`scripts/configure_iya_sts.py` uses `ADMIN_API_CLIENT_SECRET` (or `STS_ADMIN_API_CLIENT_SECRET`) for an `admin:read admin:write` token. Defining the realm attribute `attr1` uses a second token, `admin:read admin:security`, and only on a `--pep` run. The demo never sees either secret.
+`scripts/configure_iya_sts.py` uses `ADMIN_API_CLIENT_SECRET` (or `STS_ADMIN_API_CLIENT_SECRET`) for an `admin:read admin:write` token. Against a product-mode iya-sts (`transactions.enforce` on) it sends an `Iya-Transaction-ID`, created with that token, on each operation the `/admin-api` index marks (`roles/add-member`, `users/set-password`); this needs an iya-sts with rcbj/iya-sts#2761, or the realm's `transactions.enforce` set to `warn`. Defining the realm attribute `attr1` uses a second token, `admin:read admin:security`, and only on a `--pep` run. The demo never sees either secret.
 
 ### Trust material
 

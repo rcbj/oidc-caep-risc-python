@@ -35,7 +35,7 @@ HERE = Path(__file__).resolve().parent
 STYLES = (HERE / "public" / "styles.css").read_bytes()
 APP_JS = (HERE / "public" / "app.js").read_bytes()
 SECRET = os.environ["SESSION_SECRET"].encode() if os.environ.get("SESSION_SECRET") else secrets.token_bytes(32)
-# Each browser's page state, keyed by its own oidc_session cookie. Many
+# Each browser's page state, keyed by its own oidc_caep_risc_python_sid cookie. Many
 # request threads read and write it at once (ThreadingHTTPServer), so a
 # change that reads and then writes holds SESSIONS_LOCK.
 SESSIONS = {}
@@ -406,7 +406,7 @@ class Demo(BaseHTTPRequestHandler):
         return _build_rp()
 
     def _session(self):
-        sid = _cookies(self.headers.get("cookie")).get("oidc_session")
+        sid = _cookies(self.headers.get("cookie")).get("oidc_caep_risc_python_sid")
         if not sid:
             return None, None
         session = SESSIONS.get(sid)
@@ -488,7 +488,7 @@ class Demo(BaseHTTPRequestHandler):
             except OidcError as err:
                 _end_many([sid])
                 body = f"<h1>Signed out</h1><p class=\"problem\">{_esc(err)}</p><p><a href=\"/\">Sign in again</a></p>"
-                return self._send(200, _page("Signed out", body), cookies=[self._cookie("oidc_session", "", max_age=0)])
+                return self._send(200, _page("Signed out", body), cookies=[self._cookie("oidc_caep_risc_python_sid", "", max_age=0)])
             login = session["login"]
             info = _userinfo(rp, sid, session)
             who = _username(login, info)
@@ -597,14 +597,14 @@ class Demo(BaseHTTPRequestHandler):
             for key in ("state", "nonce", "code_verifier", "redirect_uri", "acr_values", "max_age", "expected_sub")
             if key in request
         }
-        cookie = self._cookie("oidc_txn", _seal(txn), path="/callback", max_age=600)
+        cookie = self._cookie("oidc_caep_risc_python_txn", _seal(txn), path="/callback", max_age=600)
         self._redirect(302, request["url"], cookies=[cookie])
 
     def _callback(self):
         rp = self._rp()
         query = {key: values[0] for key, values in parse_qs(urlsplit(self.path).query, keep_blank_values=True).items()}
-        txn = _unseal(_cookies(self.headers.get("cookie")).get("oidc_txn"))
-        clear = self._cookie("oidc_txn", "", path="/callback", max_age=0)
+        txn = _unseal(_cookies(self.headers.get("cookie")).get("oidc_caep_risc_python_txn"))
+        clear = self._cookie("oidc_caep_risc_python_txn", "", path="/callback", max_age=0)
         try:
             if not txn:
                 raise OidcError("validation", "this callback is not a sign-in this browser started")
@@ -615,7 +615,7 @@ class Demo(BaseHTTPRequestHandler):
             # A browser that signs in again ("Sign in with another account")
             # replaces its session: the old one ends everywhere, as a
             # sign-out would end it.
-            replaced = _cookies(self.headers.get("cookie")).get("oidc_session")
+            replaced = _cookies(self.headers.get("cookie")).get("oidc_caep_risc_python_sid")
             if replaced and replaced != sid:
                 _end_many([replaced])
             _sweep_expired()
@@ -631,7 +631,7 @@ class Demo(BaseHTTPRequestHandler):
             page_session["login"] = _shown(login)
             if RECEIVER["obj"] is not None:
                 RECEIVER["obj"].track(tracked_from_login(sid, login))
-            cookie = self._cookie("oidc_session", sid, max_age=8 * 3600)
+            cookie = self._cookie("oidc_caep_risc_python_sid", sid, max_age=8 * 3600)
             self._redirect(303, "/", cookies=[clear, cookie])
         except Exception as err:
             what = f"{err.code}: {err}" if isinstance(err, OidcError) else str(err)
@@ -641,7 +641,7 @@ class Demo(BaseHTTPRequestHandler):
         sid, _session = self._session()
         if sid:
             _end_many([sid])
-        self._redirect(303, "/", cookies=[self._cookie("oidc_session", "", max_age=0)])
+        self._redirect(303, "/", cookies=[self._cookie("oidc_caep_risc_python_sid", "", max_age=0)])
 
 
 def _load_raw():
