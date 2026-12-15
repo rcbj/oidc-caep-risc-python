@@ -386,21 +386,21 @@ def _demo_sign_in(demo, port, person, old_sid=None):
     request = rp.authorize(login_hint=person)
     _status, location = _manual(request["url"])
     txn = {key: request[key] for key in ("state", "nonce", "code_verifier", "redirect_uri") if key in request}
-    cookie = f"oidc_txn={demo._seal(txn)}"
+    cookie = f"oidc_caep_risc_python_txn={demo._seal(txn)}"
     if old_sid:
-        cookie += f"; oidc_session={old_sid}"
+        cookie += f"; oidc_caep_risc_python_sid={old_sid}"
     response, _body = _demo_request(port, "GET", "/callback?" + urlencode(_query(location)), cookie)
     assert response.status == 303, response.status
     for raw in response.headers.get_all("set-cookie") or []:
         pair = raw.split(";", 1)[0]
-        if pair.startswith("oidc_session="):
-            return pair[len("oidc_session="):]
+        if pair.startswith("oidc_caep_risc_python_sid="):
+            return pair[len("oidc_caep_risc_python_sid="):]
     raise AssertionError("no session cookie")
 
 
 def _demo_status(port, sid):
     import json as _json
-    _response, body = _demo_request(port, "GET", "/live-status", f"oidc_session={sid}" if sid else None)
+    _response, body = _demo_request(port, "GET", "/live-status", f"oidc_caep_risc_python_sid={sid}" if sid else None)
     return _json.loads(body)
 
 
@@ -414,7 +414,7 @@ def test_concurrency_several_people_use_the_demo_at_once_and_see_only_their_own_
     for index, status in enumerate(statuses):
         assert status["signedIn"] is True and status["sub"] == people[index], "a page showed another person's sign-in"
     assert _demo_status(port, None)["signedIn"] is False
-    _demo_request(port, "POST", "/logout", f"oidc_session={sids[0]}")
+    _demo_request(port, "POST", "/logout", f"oidc_caep_risc_python_sid={sids[0]}")
     assert _demo_status(port, sids[0])["signedIn"] is False
     assert demo.Demo.rp.session(sids[0]) is None
     for index in range(1, len(people)):

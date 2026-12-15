@@ -513,8 +513,8 @@ def test_demo_flow_matches_the_policy(tmp_path):
             demo.SESSIONS[user] = {"login": login, "userinfo": {}, "expires": time.time() + 3600}
         server = _serve(demo.Demo)
         port = server.server_address[1]
-        allowed = "oidc_session=" + _ALLOWED
-        denied = "oidc_session=" + _DENIED
+        allowed = "oidc_caep_risc_python_sid=" + _ALLOWED
+        denied = "oidc_caep_risc_python_sid=" + _DENIED
         try:
             for path in ("/attribute-protected", "/orders/42"):
                 status, body, _location = _exchange(port, "GET", path)
