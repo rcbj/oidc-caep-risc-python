@@ -26,6 +26,7 @@ from oidc_caep_risc.dpop import DPoPKey, htu_of
 from oidc_caep_risc.keys import sign_jws
 from oidc_caep_risc.b64 import b64url_encode
 
+import test_rp
 from test_rp import CLIENT, SECRET, _manual, _query, _sign_in, _start_provider
 
 _DEFAULTS = {
@@ -42,6 +43,8 @@ _DEFAULTS = {
     "expires_in": 300,
     "token_type": None,
     "refresh_fails": False,
+    "access_token_length": 0,
+    "userinfo_status": None,
 }
 
 
@@ -56,6 +59,7 @@ def provider():
 def stub(provider):
     provider.update(_DEFAULTS)
     provider["seen"] = []
+    provider["userinfo_headers"] = []
     provider.pop("pushed", None)
     provider.pop("authorize_params", None)
     yield provider
@@ -272,6 +276,54 @@ def test_proof_shape():
     with_token = json.loads(_unb64(key.proof("GET", "https://rs.example/x", access_token="tok").split(".")[1]))
     import hashlib
     assert with_token["ath"] == b64url_encode(hashlib.sha256(b"tok").digest())
+
+
+# An ML-DSA-87 access token and an ML-DSA-87 proof make about 18 KB of headers (rcbj/iya-sts#3238).
+
+# The length of a real access token iya-sts signs with ML-DSA-87. The stub's token is filler of that length.
+_ML_DSA_87_TOKEN_LENGTH = 7000
+
+
+@pytest.fixture()
+def large(stub):
+    """A relying party with an ML-DSA-87 DPoP key, signed in with an access token of that length."""
+    stub["dpop_algs"] = ["ML-DSA-87"]
+    stub["access_token_length"] = _ML_DSA_87_TOKEN_LENGTH
+    test_rp._DPOP_CHECK_ALGS["algs"] = ("ML-DSA-87",)
+    try:
+        rp = RelyingParty.create(_minimal(stub, dpop="always", dpopAlg="ML-DSA-87"))
+        login = _sign_in(rp)["login"]
+        assert len(login["access_token"]) == _ML_DSA_87_TOKEN_LENGTH
+        yield rp, login
+    finally:
+        test_rp._DPOP_CHECK_ALGS["algs"] = ("ES256",)
+
+
+def test_ml_dsa_87_request_over_16_kb_is_sent_whole(stub, large):
+    rp, login = large
+    assert rp.userinfo(login["access_token"], login["subject"])["sub"] == "user-1"
+    assert len(stub["userinfo_headers"]) == 1
+    authorization, dpop = stub["userinfo_headers"][0]
+    assert authorization == f"DPoP {login['access_token']}"
+    # check_proof verified this proof's signature, which covers all of it, and its ath.
+    proof = _proofs(stub, "/userinfo")[-1]
+    assert proof["header"]["alg"] == "ML-DSA-87"
+    assert proof["jkt"] == rp.dpop.thumbprint
+    # An ML-DSA-87 signature is 4627 octets.
+    assert len(_unb64(dpop.split(".")[2])) == 4627
+    size = len(authorization) + len(dpop)
+    print(f"Authorization and DPoP headers: {size} characters")
+    assert size > 16384
+
+
+def test_431_to_a_large_request_names_the_status(stub, large):
+    rp, login = large
+    stub["userinfo_status"] = 431
+    with pytest.raises(OidcError, match="userinfo answered 431") as refused:
+        rp.userinfo(login["access_token"], login["subject"])
+    assert refused.value.code == "protocol"
+    # Asked once: the refusal is not retried.
+    assert len(stub["userinfo_headers"]) == 1
 
 
 def _unb64(part):

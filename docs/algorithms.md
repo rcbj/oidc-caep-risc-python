@@ -61,6 +61,10 @@ Every signature goes through `signer.Signer.sign` (`src/oidc_caep_risc/signer.py
 
 Request objects (JAR) are not signed: with `par` the authorization parameters are pushed as a plain form (RFC 9126), and without it they go in the query. `client_secret_basic` and `client_secret_post` sign nothing. The optional embedded PEP (`pep` section, the `iya-pep` package) signs its own assertion and DPoP proofs with `pep.assertionKey`; that is `iya-pep`'s signing, and this library only refuses a PEP key that is the `private_key_jwt` key or the DPoP key. That comparison needs `iya_pep.jwk_thumbprint`, which in iya-pep 0.1.0 computes nothing for an AKP key, so a post-quantum `private_key_jwt` or DPoP key together with a `pep` section is refused (fail closed) until iya-pep does.
 
+### Request size with post-quantum DPoP
+
+A request bound with DPoP carries the access token and the proof in its headers, and post-quantum signatures make both large: about 18,200 characters when both are signed with ML-DSA-87, and about 13,500 with ML-DSA-65. This library sends such a request whole. The API or proxy that receives it must accept at least 32 KB of request headers; many stop at 8 or 16 KB by default and answer 431 (`userinfo()` then raises an `OidcError` that names the status). Until yours accepts that much, `dpopAlg` can stay classical (`ES256`, the default).
+
 ## Encryption algorithms
 
 The library encrypts nothing. It **decrypts** what the provider encrypts to it, in `src/oidc_caep_risc/jwe.py` (`jwe.decrypt`), called from `RelyingParty._open`:
