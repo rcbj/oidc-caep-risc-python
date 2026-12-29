@@ -699,9 +699,12 @@ def test_an_account_wide_event_naming_one_session_ends_every_session_of_the_user
     from test_ssf import _session
 
     stub = _start_transmitter()
+    stub["state"]["dpop"] = True
     try:
         ended = []
-        receiver = SignalsReceiver(transmitter=stub["url"], on_end_sessions=lambda ids, event: ended.append(sorted(ids)),
+        rp = _rp(store=_CasStore(), provider=_static(), metadata=_metadata(stub["url"], dpop=True))
+        receiver = SignalsReceiver(transmitter=stub["url"], relying_party=rp,
+                                   on_end_sessions=lambda ids, event: ended.append(sorted(ids)),
                                    poll_interval_ms=60_000, log=_Quiet())
         receiver.start()
         receiver.stop()
@@ -921,13 +924,13 @@ def test_a_failed_forget_while_ending_sessions_leaves_the_set_to_be_delivered_ag
         stub["close"]()
 
 
-def _expiring(rp, session_id, token="AT-1"):
+def _expiring_session(rp, session_id, token="AT-1"):
     rp.remember_session(session_id, _login(token=token, expires_in=5))
 
 
 def test_a_refresh_that_fails_for_another_reason_keeps_the_session():
     rp = _rp()
-    _expiring(rp, "s")
+    _expiring_session(rp, "s")
 
     def broken(refresh_token, previous=None):
         raise OidcError("protocol", "the token endpoint answered 503")
@@ -940,7 +943,7 @@ def test_a_refresh_that_fails_for_another_reason_keeps_the_session():
 
 def test_invalid_grant_after_another_process_rotated_keeps_its_tokens_even_when_they_are_old():
     rp = _rp()
-    _expiring(rp, "s")
+    _expiring_session(rp, "s")
 
     def rotated_elsewhere(refresh_token, previous=None):
         rp.remember_session("s", _login(token="AT-other", refresh="RT-other", expires_in=5))
@@ -954,7 +957,7 @@ def test_invalid_grant_after_another_process_rotated_keeps_its_tokens_even_when_
 
 def test_invalid_grant_whose_re_read_finds_nothing_removes_nothing():
     rp = _rp()
-    _expiring(rp, "s")
+    _expiring_session(rp, "s")
     real = rp.sessions.read
     reads = []
 
