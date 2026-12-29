@@ -13,8 +13,15 @@ or, for an application-supplied store with no key provider, the unencrypted form
 The plaintext of an envelope is the JSON of {"version", "created_at", "last_used_at", "entry"}.
 The additional authenticated data is the length-prefixed (4-byte big-endian) concatenation of
 the UTF-8 of "iya-token-cache/v1", the namespace, the slot and the key id, so an envelope
-moved to another slot, namespace or key id does not open. A record that does not open is
-treated as no entry and deleted.
+moved to another slot, namespace or key id does not open. A record whose tag does not verify,
+or that is not a well-formed envelope, is treated as no entry and deleted. A record sealed
+under a key id the provider does not know (yet, or any longer) is a miss and is KEPT, so a
+rolling key rotation across processes loses nothing; an error raised by the key provider
+itself is raised to the caller and deletes nothing.
+
+Versions are unforgeable across re-creation: an entry starts at a random 63-bit generation,
+and each write adds one, so a compare-and-set holding the version of an entry that was
+deleted and created again under the same key fails.
 
 The slot is base64url(HMAC-SHA-256(index_key, id)), or base64url(SHA-256(id)) with no key
 provider. A secondary index slot is "i." followed by the same over "<kind>\\0<value>"; "." is
@@ -31,11 +38,14 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import secrets
 import struct
 import sys
 import threading
 import time
+import weakref
+from collections import OrderedDict
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -50,9 +60,46 @@ REDACTED = "<redacted>"
 SECRET_FIELDS = frozenset((
     "access_token", "refresh_token", "id_token", "client_secret", "clientSecret",
     "privateKeyPem", "dpopKeyPem", "encryptionKeys", "key", "password", "assertion",
+    "code_verifier", "nonce", "state",
 ))
 
 _log = logging.getLogger(__name__)
+_B64U = re.compile(r"\A[A-Za-z0-9_-]*\Z")
+_warned = set()
+_warned_lock = threading.Lock()
+
+
+def warn_once(logger, what, message):
+    """Logs message at WARNING the first time what is seen in this process, and never again."""
+    with _warned_lock:
+        if what in _warned:
+            return False
+        _warned.add(what)
+    logger.warning(message)
+    return True
+
+
+def _generation():
+    """The version a new entry starts at: random, so a re-created entry never repeats one."""
+    return secrets.randbits(63) or 1
+
+
+_store_locks = weakref.WeakKeyDictionary()
+_store_locks_by_id = {}
+_store_locks_guard = threading.Lock()
+
+
+def _store_lock(store):
+    """One lock per store object, shared by every SealedCache over it (get-check-set stores)."""
+    with _store_locks_guard:
+        try:
+            lock = _store_locks.get(store)
+            if lock is None:
+                lock = threading.Lock()
+                _store_locks[store] = lock
+            return lock
+        except TypeError:  # not weakly referenceable, or not hashable: key it by identity
+            return _store_locks_by_id.setdefault(id(store), threading.Lock())
 
 
 def _b64u(data):
@@ -60,7 +107,8 @@ def _b64u(data):
 
 
 def _unb64u(value):
-    if not isinstance(value, str):
+    """Strict base64url: the URL-safe alphabet only, no padding, no length that cannot decode."""
+    if not isinstance(value, str) or not _B64U.match(value) or len(value) % 4 == 1:
         raise ValueError("not base64url")
     return base64.urlsafe_b64decode(value + "=" * ((4 - len(value) % 4) % 4))
 
@@ -228,31 +276,48 @@ def seal(provider, namespace, slot, body):
     return {"v": 1, "kid": kid, "nonce": _b64u(nonce), "ct": _b64u(ct), "version": body["version"]}
 
 
-def open_record(provider, namespace, slot, record):
-    """The body of a record, or None when it does not open, authenticate or match its slot."""
+OPENED, MISS, BROKEN = "opened", "miss", "broken"
+
+
+def _open(provider, namespace, slot, record):
+    """(status, body): OPENED with the body; MISS (an unknown key id: keep the record);
+    BROKEN (a bad tag or a malformed envelope: the record may be deleted).
+
+    An exception the key provider raises is not caught: it is the provider's failure, not the
+    record's, and must neither delete the entry nor pass for a miss nobody hears about.
+    """
     if not isinstance(record, dict):
-        return None
-    try:
-        if provider is None:
-            if record.get("v") != 0 or not isinstance(record.get("body"), dict):
-                return None
-            body = record["body"]
-        else:
-            if record.get("v") != 1 or not isinstance(record.get("kid"), str):
-                return None
-            key = provider.by_id(record["kid"])
-            if key is None:
-                return None
+        return BROKEN, None
+    if provider is None:
+        body = record.get("body")
+        if record.get("v") != 0 or not isinstance(body, dict):
+            return BROKEN, None
+    else:
+        kid = record.get("kid")
+        if record.get("v") != 1 or not isinstance(kid, str):
+            return BROKEN, None
+        key = provider.by_id(kid)
+        if key is None:
+            return MISS, None
+        try:
             nonce = _unb64u(record.get("nonce"))
+            ct = _unb64u(record.get("ct"))
             if len(nonce) != 12:
-                return None
-            plain = AESGCM(key).decrypt(nonce, _unb64u(record.get("ct")), _aad(namespace, slot, record["kid"]))
+                return BROKEN, None
+            plain = AESGCM(key).decrypt(nonce, ct, _aad(namespace, slot, kid))
             body = json.loads(plain.decode("utf-8"))
-        if not isinstance(body, dict) or body.get("version") != record.get("version"):
-            return None
-        return body
-    except Exception:  # an invalid tag, bad base64, bad JSON: no entry, never an error
-        return None
+        except Exception:  # an invalid tag, bad base64, bad JSON: the record is broken
+            return BROKEN, None
+    version = body.get("version") if isinstance(body, dict) else None
+    if (not isinstance(version, int) or isinstance(version, bool) or version != record.get("version")):
+        return BROKEN, None
+    return OPENED, body
+
+
+def open_record(provider, namespace, slot, record):
+    """The body of a record, or None when it does not open (see _open for why)."""
+    _status, body = _open(provider, namespace, slot, record)
+    return body
 
 
 def _record(provider, namespace, slot, body):
@@ -266,8 +331,9 @@ class SealedCache:
 
     store: get(slot) / set(slot, record) / delete(slot), and optionally
     compare_and_set(slot, expected_version, record) -> bool (expected_version None means "absent").
-    Without compare_and_set, writes fall back to get-check-set under this object's lock, which is
-    atomic within one process only.
+    Without compare_and_set, writes fall back to get-check-set under a lock held per store object
+    (shared by every SealedCache over that store in this process), which is atomic within one
+    process only.
 
     idle_timeout_ms (default 24 h) and absolute_lifetime_ms (default 30 days) are checked at
     every read; 0 turns that one off. An expired entry is deleted and read as absent.
@@ -284,7 +350,7 @@ class SealedCache:
                           else _lifetime(absolute_lifetime_ms, "absoluteLifetime")) / 1000
         self._index = index
         self._clock = clock or time.time
-        self._lock = threading.Lock()
+        self._store_lock = _store_lock(store)
 
     def __repr__(self):
         sealed = "sealed" if self._provider is not None else "unencrypted"
@@ -302,12 +368,19 @@ class SealedCache:
     # -- the backing store, record by record ----------------------------------------------
 
     def _read_slot(self, slot):
-        """(body, version) or (None, None). A record that does not open is deleted."""
+        """(body, version), or (None, None) for no entry.
+
+        A broken record is deleted. A record under an unknown key id is kept and read as
+        (None, its version), so a write that means to replace it can, by compare-and-set.
+        """
         record = self.store.get(slot)
         if record is None:
             return None, None
-        body = open_record(self._provider, self._namespace, slot, record)
-        if body is None:
+        status, body = _open(self._provider, self._namespace, slot, record)
+        if status == MISS:
+            version = record.get("version")
+            return None, (version if isinstance(version, int) and not isinstance(version, bool) else None)
+        if status == BROKEN:
             self._drop_broken(slot, record)
             return None, None
         return body, body["version"]
@@ -327,7 +400,7 @@ class SealedCache:
         if callable(cas):
             return bool(cas(slot, expected, record))
         # get-check-set: atomic within this process only (documented for application stores).
-        with self._lock:
+        with self._store_lock:
             now = self.store.get(slot)
             have = now.get("version") if isinstance(now, dict) else None
             if (now is None) != (expected is None) or have != expected:
@@ -373,10 +446,15 @@ class SealedCache:
         expires_at (seconds since the epoch) is a third end the entry cannot outlive.
         """
         slot = self.slot(key)
+        # Listed before the write, so a removal by name that runs between the write and the
+        # listing still finds it, and again after, in case a removal that ran first unlisted it.
+        self._list(slot, entry)
         for _ in range(_CAS_ATTEMPTS):
             old, version = self._read_slot(slot)
             now = self._clock()
-            body = {"version": (version or 0) + 1, "created_at": now, "last_used_at": now, "entry": dict(entry)}
+            fresh = old is None and version is None
+            body = {"version": _generation() if fresh else version + 1, "created_at": now,
+                    "last_used_at": now, "entry": dict(entry)}
             if expires_at is not None:
                 body["expires_at"] = float(expires_at)
             if self._cas(slot, version, body):
@@ -420,10 +498,14 @@ class SealedCache:
         """Removes whatever the slot holds, and its index listings. Absent is not an error."""
         for _ in range(_CAS_ATTEMPTS):
             body, version = self._read_slot(slot)
-            if body is None:
+            if body is None and version is None:
                 return False
             if self._cas(slot, version, None):
-                self._unlist(slot, body.get("entry"))
+                # An entry under a key id this process does not know is deleted too: a removal
+                # asked for is never kept back because it cannot be read. Its listings, which
+                # cannot be read either, are dropped by the next look-up that finds them stale.
+                if body is not None:
+                    self._unlist(slot, body.get("entry"))
                 return True
         return False
 
@@ -446,7 +528,11 @@ class SealedCache:
     def _still_named(self, slot, name):
         """Whether the slot now holds an entry listed under name: a write that raced a removal."""
         record = self.store.get(slot)
-        body = open_record(self._provider, self._namespace, slot, record) if record is not None else None
+        if record is None:
+            return False
+        status, body = _open(self._provider, self._namespace, slot, record)
+        if status == MISS:
+            return True  # an entry this process cannot read may still be named: keep the listing
         return body is not None and name in self._names(body.get("entry"))
 
     def _edit_index(self, islot, add=None, remove=None, name=None):
@@ -468,7 +554,8 @@ class SealedCache:
                     return
                 continue
             now = self._clock()
-            nxt = {"version": (version or 0) + 1, "created_at": now, "last_used_at": now, "slots": slots}
+            nxt = {"version": _generation() if version is None else version + 1, "created_at": now,
+                   "last_used_at": now, "slots": slots}
             if self._cas(islot, version, nxt):
                 return
         raise RuntimeError("the cache index kept changing while it was being written")
@@ -508,20 +595,34 @@ def _lifetime(value, name):
 
 
 class MemoryRecordStore:
-    """A backing store in this process's memory, with compare_and_set. Thread-safe."""
+    """A backing store in this process's memory, with compare_and_set. Thread-safe.
+
+    It carries the random key provider for the entries sealed in it (key_provider()), so every
+    cache built over the same store object opens the same entries. It also keeps the order its
+    entry slots were created in (slots only: hashes, no identifier, nothing decrypted), so the
+    oldest entry is found in constant time (oldest_entry()).
+    """
 
     def __init__(self):
         self._records = {}
-        self._entries = 0
+        self._order = OrderedDict()
         self._lock = threading.Lock()
+        self._provider = None
+
+    def key_provider(self):
+        """This store's RandomCacheKeyProvider, made the first time it is asked for."""
+        with self._lock:
+            if self._provider is None:
+                self._provider = RandomCacheKeyProvider()
+            return self._provider
 
     def _put(self, slot, record):
         if record is None:
-            if self._records.pop(slot, None) is not None and not slot.startswith("i."):
-                self._entries -= 1
+            self._records.pop(slot, None)
+            self._order.pop(slot, None)
             return
-        if slot not in self._records and not slot.startswith("i."):
-            self._entries += 1
+        if not slot.startswith("i.") and slot not in self._order:
+            self._order[slot] = None
         self._records[slot] = dict(record)
 
     def get(self, slot):
@@ -553,7 +654,12 @@ class MemoryRecordStore:
     def entry_count(self):
         """How many records are entries rather than index records."""
         with self._lock:
-            return self._entries
+            return len(self._order)
+
+    def oldest_entry(self):
+        """The slot of the oldest entry still held (not an index record), or None."""
+        with self._lock:
+            return next(iter(self._order), None)
 
     def __len__(self):
         with self._lock:

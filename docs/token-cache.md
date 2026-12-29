@@ -12,7 +12,7 @@ Everything that needs nothing outside the process is on; everything that needs t
 
 | Feature | Default | Option |
 |---|---|---|
-| Entries sealed with AES-256-GCM | On for the library's own memory store, with a random key made when the client is built | `cache_key_provider=` for a store you supply |
+| Entries sealed with AES-256-GCM | On for the library's own memory store, with a random key the store makes and keeps (every client given the same store object shares it) | `cache_key_provider=` for a store you supply |
 | Slot keys hashed | On: HMAC-SHA-256 with the provider's index key, SHA-256 with no provider | — |
 | Idle timeout | 24 hours (`86400000` ms) | `idleTimeout` (milliseconds), `0` turns it off |
 | Absolute lifetime | 30 days (`2592000000` ms) | `absoluteLifetime` (milliseconds), `0` turns it off |
@@ -34,13 +34,17 @@ Every entry the store holds is an envelope, a JSON-serializable dictionary:
 
 The cipher is AES-256-GCM from `cryptography` (`AESGCM`), with a fresh random nonce on every write. The additional authenticated data is the length-prefixed (4-byte big-endian length, then the bytes) UTF-8 of `iya-token-cache/v1`, the store namespace (`oidc-caep-risc/sessions`), the hashed slot key and `kid`, so an envelope copied to another slot, another namespace or another key id does not open. The plaintext holds the entry, its `version`, `created_at` and `last_used_at`.
 
-An entry that does not open (a wrong or retired key, a tampered envelope, a record from an older release, a plaintext record while a key is configured) is treated as no session: it is deleted, and `session()` returns `None`, so the person signs in again. It is never an exception the application has to handle.
+An entry that does not open (a tampered envelope, a malformed one, a record from an older release, a plaintext record while a key is configured) is treated as no session: it is deleted, and `session()` returns `None`, so the person signs in again. It is never an exception the application has to handle.
+
+An entry sealed under a key id the provider does not know is a miss and is **kept**: during a rolling key rotation, a process that has not yet got the new key, or has already dropped the old one, loses nothing, and the processes that hold the key still read it. `forget_session` and a Shared Signals removal still delete it. An error the key provider itself raises (a KMS that cannot be reached) is raised to the caller and deletes nothing.
+
+Each entry's `version` starts at a random 63-bit number and goes up by one on every write, so a compare-and-set holding the version of a sign-in that was removed and made again under the same session id fails. The base64url fields are decoded strictly: the URL-safe alphabet, no padding.
 
 ## Key providers
 
 A `CacheKeyProvider` has `current()` → `(kid, key)` for new writes, `by_id(kid)` → the key or `None`, and `index_key()` → the stable 32-byte HMAC key for slot keys.
 
-- **`RandomCacheKeyProvider`** (the default for `MemorySessionTokenStore`): 32 random bytes made when the client is built, held in that object only, never exported or logged. The entries die with the process anyway.
+- **`RandomCacheKeyProvider`** (the default for `MemorySessionTokenStore`): 32 random bytes the store makes the first time a client uses it (`store.key_provider()`), held in memory only, never exported or logged, so two clients given the same store object read each other's entries. The entries die with the process anyway.
 - **`StaticCacheKeyProvider(keys={"k1": key}, current="k1", index_key=...)`**: keys from the application's configuration or secret store (32 bytes, or their base64url). For a store several processes share, or one that outlives a restart, every process needs the same keys.
 - **`CallbackCacheKeyProvider(current=..., by_id=..., index_key=...)`**, or a subclass of `CacheKeyProvider`: for a KMS or a secret manager. The library takes no KMS or store SDK as a dependency; the application supplies the callables.
 
@@ -53,17 +57,17 @@ keys = StaticCacheKeyProvider({"2026-12": key_bytes}, "2026-12", index_key=index
 rp = RelyingParty.from_file("oidc.json", session_store=RedisStore(), cache_key_provider=keys)
 ```
 
-**A store you supply with no provider** keeps working as before, unencrypted (`{"v": 0, "version": n, "body": {...}}`), and the library logs one warning naming `cache_key_provider`. Your store must then keep the entries confidential itself.
+**A store you supply with no provider** keeps working as before, unencrypted (`{"v": 0, "version": n, "body": {...}}`), and the library logs one warning naming `cache_key_provider`, once per process. Your store must then keep the entries confidential itself.
 
 ## The store interface
 
-`SessionTokenStore` is keyed by slot and holds records: `get(slot)`, `set(slot, record)`, `delete(slot)`, and optionally `compare_and_set(slot, expected_version, record)`, which writes `record` (or deletes, for `None`) only if the slot holds a record of `expected_version` (`None`: holds nothing), atomically, and returns whether it wrote. `MemorySessionTokenStore` implements all four. A store without `compare_and_set` gets get-check-set under a lock in the process, which is atomic within one process only: two processes refreshing the same session at once may then both write. Implement `compare_and_set` (a Redis `WATCH`/`MULTI`, a SQL `UPDATE ... WHERE version = ?`) for a shared store.
+`SessionTokenStore` is keyed by slot and holds records: `get(slot)`, `set(slot, record)`, `delete(slot)`, and optionally `compare_and_set(slot, expected_version, record)`, which writes `record` (or deletes, for `None`) only if the slot holds a record of `expected_version` (`None`: holds nothing), atomically, and returns whether it wrote. `MemorySessionTokenStore` implements all four. A store without `compare_and_set` gets get-check-set under a lock held per store object (every client over that store object in the process shares it), which is atomic within one process only: two processes refreshing the same session at once may then both write. Implement `compare_and_set` (a Redis `WATCH`/`MULTI`, a SQL `UPDATE ... WHERE version = ?`) for a shared store.
 
 `rp.sessions` is a `SessionTokenCache` over that store: `get`, `set` and `delete` by session identifier, as before, plus `read`/`replace` (compare-and-set by version) and `revoke`.
 
 ## Hashed slot keys
 
-The store never sees a session identifier, a subject, a provider session id or an email address. An entry's slot is `base64url(HMAC-SHA-256(index_key, session_id))`, or `base64url(SHA-256(session_id))` with no provider. The secondary indexes the cache keeps in the same store, by subject (`sub`), by provider session (`sid`) and by email, are slots `i.` + `base64url(HMAC-SHA-256(index_key, kind + "\0" + value))`, and hold only the slots of the entries they list (sealed like any entry). `.` is not in the base64url alphabet, so an index slot can never be a session's.
+The store never sees a session identifier, a subject, a provider session id or an email address. An entry's slot is `base64url(HMAC-SHA-256(index_key, session_id))`, or `base64url(SHA-256(session_id))` with no provider. The secondary indexes the cache keeps in the same store, by subject (`sub`), by provider session (`sid`) and by email, are slots `i.` + `base64url(HMAC-SHA-256(index_key, kind + "\0" + value))`, and hold only the slots of the entries they list (sealed like any entry). A sign-in is listed by email only when its ID token says `email_verified: true`, so an event naming an email never removes the tokens of someone who only claimed that address. An entry is listed before it is written and again after, so a revocation that runs while it is being written still finds it. `.` is not in the base64url alphabet, so an index slot can never be a session's.
 
 **Upgrading changes slot keys**: entries an earlier release wrote under the raw session identifier are never read again, so sessions in a persistent store sign in once more after the upgrade. Delete the old rows at your convenience.
 
@@ -86,16 +90,17 @@ A `SignalsReceiver` given `relying_party=rp` removes the affected entries throug
 | Event | Removes |
 |---|---|
 | CAEP `session-revoked` | that provider session's entries when the subject names one, else every entry of the person |
-| CAEP `credential-change`, `token-claims-change` | every entry of the person (the next request signs in again) |
-| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `identifier-changed` | every entry of the person |
+| CAEP `credential-change`, `token-claims-change` | every entry of the person: the cached tokens only (the next request signs in again); the local session is not ended, as before |
+| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | every entry of the person |
+| RISC `identifier-changed` | every entry of the person, when it is delivered. It is not requested by default |
 
-A person is matched by `sub` (an `iss_sub` subject from the transmitter's issuer) and by email. The event handed to `on()` handlers carries `tokens_removed`. `remove_tokens_on=` replaces the list (`DEFAULT_TOKEN_REMOVING_EVENTS`); `identifier-changed` is now among the events requested by default. What the receiver already did is unchanged: `on_end_sessions` is called for `end_on` events with the local sessions this process tracked.
+A person is matched by `sub` (an `iss_sub` subject from the transmitter's issuer) and by email. The event handed to `on()` handlers carries `tokens_removed`. `remove_tokens_on=` replaces the list (`DEFAULT_TOKEN_REMOVING_EVENTS`). The events requested and `DEFAULT_ENDING_EVENTS` are as in earlier releases: `identifier-changed` is handled but not requested (add `EVENT["identifierChanged"]` to `events_requested` to get it), and neither it nor `credential-change` ends a session by default. Removing the cached tokens on `credential-change` and `token-claims-change` is new, and happens only for a receiver given `relying_party=`; pass `remove_tokens_on=` without them to keep the old behaviour. What the receiver already did is unchanged: `on_end_sessions` is called for `end_on` events with the local sessions this process tracked.
 
 The receiver's own `MemorySessionIndex` stays in this process's memory and keeps the identifiers it must send in Add Subject and Remove Subject, and the application's own session ids it hands to `on_end_sessions`; it is never written to a store.
 
 ## Redaction
 
-A sign-in, an access-token view and a client-credentials token are `TokenSet`s: ordinary dictionaries (`json.dumps`, `["access_token"]`) whose `repr` and `str` replace every token with `<redacted>`. The resolved configuration's `repr` hides the client secret and every private key; key providers, the cache and the memory store print no key and no entry. No log line or error message of the library carries a token, a client secret or a key; a refresh failure's message has the refresh token taken out.
+A sign-in, an access-token view and a client-credentials token are `TokenSet`s, and `authorize()` returns an `AuthorizationTransaction` (a `TokenSet` whose `repr` also hides the query of `url`, which carries `state` and `nonce`), whose `state`, `nonce` and `code_verifier` are hidden: ordinary dictionaries (`json.dumps`, `["access_token"]`) whose `repr` and `str` replace every token with `<redacted>`. The resolved configuration's `repr` hides the client secret and every private key; key providers, the cache and the memory store print no key and no entry. No log line or error message of the library carries a token, a client secret or a key; a refresh failure's message has the refresh token taken out.
 
 ## Wiping memory
 

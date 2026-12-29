@@ -39,7 +39,7 @@ RISC_EVENTS = tuple(uri for uri in EVENT.values() if uri.startswith(_RISC))
 DEFAULT_EVENTS_REQUESTED = (
     EVENT["sessionRevoked"], EVENT["credentialChange"], EVENT["assuranceLevelChange"], EVENT["tokenClaimsChange"],
     EVENT["accountDisabled"], EVENT["accountEnabled"], EVENT["accountPurged"], EVENT["credentialCompromise"],
-    EVENT["sessionsRevoked"], EVENT["accountCredentialChangeRequired"], EVENT["identifierChanged"],
+    EVENT["sessionsRevoked"], EVENT["accountCredentialChangeRequired"],
 )
 
 DEFAULT_ENDING_EVENTS = (
@@ -51,7 +51,10 @@ DEFAULT_ENDING_EVENTS = (
 # The events that remove the person's entries from the relying party's session token cache, through
 # the store, so every process sharing it sees the removal. CAEP session-revoked naming a provider
 # session removes that session's entries only; every other one removes all of the person's.
-# The next request for a token finds none and the person signs in again.
+# The next request for a token finds none and the person signs in again. These remove cached
+# tokens only (with relying_party= set); none of them is added to DEFAULT_ENDING_EVENTS.
+# identifier-changed is handled when it is delivered but is not requested by default: request it
+# with events_requested=[*DEFAULT_EVENTS_REQUESTED, EVENT["identifierChanged"]].
 DEFAULT_TOKEN_REMOVING_EVENTS = (
     EVENT["sessionRevoked"], EVENT["credentialChange"], EVENT["tokenClaimsChange"],
     EVENT["sessionsRevoked"], EVENT["accountDisabled"], EVENT["accountPurged"],

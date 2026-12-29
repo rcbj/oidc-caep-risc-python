@@ -29,7 +29,9 @@ from oidc_caep_risc import (
     StaticCacheKeyProvider,
     TokenSet,
 )
-from oidc_caep_risc.token_cache import AAD_LABEL, DEFAULT_ABSOLUTE_LIFETIME_MS, DEFAULT_IDLE_TIMEOUT_MS
+from oidc_caep_risc import token_cache
+from oidc_caep_risc.ssf.events import DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED
+from oidc_caep_risc.token_cache import AAD_LABEL, DEFAULT_ABSOLUTE_LIFETIME_MS, DEFAULT_IDLE_TIMEOUT_MS, SealedCache
 
 from test_ssf import _Quiet, _deliver, _start_transmitter
 
@@ -66,7 +68,7 @@ def _rp(store=None, provider=None, metadata=None, **over):
     return RelyingParty(config, metadata or _metadata(), session_store=store, cache_key_provider=provider)
 
 
-def _login(person="alice", sid="IDP-1", token="AT-1", refresh="RT-1", expires_in=600, email=None):
+def _login(person="alice", sid="IDP-1", token="AT-1", refresh="RT-1", expires_in=600, email=None, verified=True):
     login = {
         "subject": person, "issuer": "https://op.example", "claims": {"sub": person},
         "access_token": token, "id_token": "ID-" + token, "token_type": "Bearer",
@@ -76,6 +78,9 @@ def _login(person="alice", sid="IDP-1", token="AT-1", refresh="RT-1", expires_in
         login["sid"] = sid
     if email:
         login["email"] = email
+        login["claims"]["email"] = email
+        if verified:
+            login["claims"]["email_verified"] = True
     return login
 
 
@@ -178,6 +183,8 @@ def test_rotation_writes_with_the_current_key_and_reads_by_kid():
     retired = SessionTokenCache(store, cache_key_provider=StaticCacheKeyProvider({"k2": KEY_2}, "k2", INDEX))
     assert retired.get("s-new")["access_token"] == "AT-2"
     assert retired.get("s-old") is None, "an entry under a retired key is no session"
+    assert store.get(rotated.slot("s-old")) is not None, "an unknown kid is a miss, not a deletion"
+    assert rotated.get("s-old")["access_token"] == "AT-1", "a process that still holds k1 reads it"
 
 
 def test_a_callback_provider_for_a_kms():
@@ -193,10 +200,12 @@ def test_a_callback_provider_for_a_kms():
     assert cache.get("s")["access_token"] == "AT-1" and calls
 
 
-def test_an_application_store_without_a_provider_stays_unencrypted_with_one_warning(caplog):
+def test_an_application_store_without_a_provider_stays_unencrypted_with_one_warning_per_process(caplog, monkeypatch):
+    monkeypatch.setattr(token_cache, "_warned", set())
     store = _JsonStore()
     with caplog.at_level(logging.WARNING):
         rp = _rp(store=store)
+        _rp(store=_JsonStore())
     warnings = [r for r in caplog.records if "cache_key_provider" in r.getMessage()]
     assert len(warnings) == 1
     rp.remember_session("s", _login())
@@ -582,3 +591,104 @@ def test_harden_process_is_opt_in_and_runs_in_a_child():
     done = json.loads(out.stdout.strip().splitlines()[-1])
     if sys.platform.startswith("linux"):
         assert done["rlimit_core"] is True
+
+
+# -- the review's fixes ------------------------------------------------------------------------
+
+
+def test_a_provider_error_is_raised_and_deletes_nothing():
+    store = _CasStore()
+    SessionTokenCache(store, cache_key_provider=_static()).set("s", _login())
+
+    def down(_kid):
+        raise ConnectionError("the KMS is unreachable")
+
+    failing = SessionTokenCache(store, cache_key_provider=CallbackCacheKeyProvider(lambda: ("k1", KEY_1), down, INDEX))
+    with pytest.raises(ConnectionError):
+        failing.get("s")
+    assert SessionTokenCache(store, cache_key_provider=_static()).get("s")["access_token"] == "AT-1"
+
+
+def test_an_unknown_kid_is_a_miss_and_a_revocation_still_removes_it():
+    store = _CasStore()
+    SessionTokenCache(store, cache_key_provider=_static()).set("s", _login())
+    other = SessionTokenCache(store, cache_key_provider=StaticCacheKeyProvider({"k2": KEY_2}, "k2", INDEX))
+    assert other.get("s") is None and store.get(other.slot("s")) is not None
+    other.delete("s")
+    assert store.get(other.slot("s")) is None
+
+
+def test_a_version_never_repeats_across_a_re_creation():
+    rp = _rp()
+    rp.remember_session("s", _login(token="AT-old"))
+    _entry, version = rp.sessions.read("s", touch=False)
+    assert version not in (None, 1)
+    rp.forget_session("s")  # signed out, or revoked
+    rp.remember_session("s", _login(token="AT-new"))  # signed in again under the same id
+    assert rp.sessions.replace("s", version, _login(token="AT-stale")) is False
+    assert rp.session("s")["access_token"] == "AT-new"
+
+
+def test_get_check_set_is_locked_per_store_object():
+    store = _JsonStore()
+    assert SealedCache(store)._store_lock is SealedCache(store)._store_lock
+    assert SealedCache(store)._store_lock is not SealedCache(_JsonStore())._store_lock
+
+
+def test_base64url_is_strict():
+    for bad in ("AA==", "A+B/", "A", "a b"):
+        with pytest.raises(ValueError):
+            token_cache._unb64u(bad)
+    store = _CasStore()
+    cache = SessionTokenCache(store, cache_key_provider=_static())
+    cache.set("s", _login())
+    record = store.get(cache.slot("s"))
+    record["nonce"] = record["nonce"] + "="
+    store.set(cache.slot("s"), record)
+    assert cache.get("s") is None and store.get(cache.slot("s")) is None
+
+
+def test_two_relying_parties_over_one_memory_store_share_its_sessions():
+    store = MemorySessionTokenStore()
+    one, two = _rp(store=store), _rp(store=store)
+    one.remember_session("s", _login())
+    assert two.session("s")["access_token"] == "AT-1"
+    assert _rp().session("s") is None, "a store of its own has a key of its own"
+
+
+def test_authorize_returns_a_transaction_whose_repr_hides_its_secrets():
+    tx = _rp().authorize()
+    assert isinstance(tx, dict) and tx["state"] and tx["nonce"] and tx["code_verifier"]
+    text = repr(tx) + str(tx)
+    for secret in (tx["state"], tx["nonce"], tx["code_verifier"]):
+        assert secret not in text
+    assert "https://op.example/authorize?" in text
+    assert json.loads(json.dumps(tx))["state"] == tx["state"]
+
+
+def test_only_a_verified_email_is_listed_for_revocation():
+    cache = SessionTokenCache(_CasStore(), cache_key_provider=_static())
+    cache.set("claimed", _login("urn:uuid:mallory", "IDP-M", email="victim@example.com", verified=False))
+    cache.set("verified", _login("urn:uuid:victim", "IDP-V", email="victim@example.com"))
+    assert cache.revoke(email="victim@example.com") == 1
+    assert cache.get("claimed") is not None and cache.get("verified") is None
+
+
+def test_identifier_changed_is_not_requested_and_nothing_new_ends_a_session_by_default():
+    assert EVENT["identifierChanged"] not in DEFAULT_EVENTS_REQUESTED
+    for event in ("identifierChanged", "credentialChange", "tokenClaimsChange"):
+        assert EVENT[event] not in DEFAULT_ENDING_EVENTS
+
+
+def test_an_entry_is_listed_before_it_is_written():
+    seen = []
+
+    class _Watching(_JsonStore):
+        def set(self, slot, record):
+            if not slot.startswith("i."):
+                raw = self.rows.get("i." + base64.urlsafe_b64encode(hashlib.sha256(b"sub\0alice").digest()).rstrip(b"=").decode())
+                seen.append(raw is not None and slot in json.loads(raw)["body"]["slots"])
+            super().set(slot, record)
+
+    SessionTokenCache(_Watching()).set("s", _login())
+    assert seen and all(seen)

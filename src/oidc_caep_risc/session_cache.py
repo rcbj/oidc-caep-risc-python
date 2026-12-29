@@ -11,8 +11,8 @@ import logging
 
 from .token_cache import (
     MemoryRecordStore,
-    RandomCacheKeyProvider,
     SealedCache,
+    warn_once,
 )
 
 NAMESPACE = "oidc-caep-risc/sessions"
@@ -48,14 +48,18 @@ class SessionTokenStore:
 
 
 class MemorySessionTokenStore(MemoryRecordStore, SessionTokenStore):
-    """This process's memory, with compare_and_set. The default; always sealed with a random key."""
+    """This process's memory, with compare_and_set. The default; always sealed with the random key
+    the store itself carries, so every RelyingParty given the same store object shares its sessions."""
 
 
 def _index_names(login):
-    """The secondary index names a sign-in is listed under: its subject, provider session, email."""
+    """The secondary index names a sign-in is listed under: its subject, provider session, and
+    its email only when the ID token says the provider verified it (email_verified true), so a
+    Shared Signals event naming an email never removes the tokens of someone who merely claimed it."""
     names = [("sub", login.get("subject")), ("sid", login.get("sid"))]
     email = login.get("email")
-    if isinstance(email, str) and email:
+    claims = login.get("claims") if isinstance(login.get("claims"), dict) else {}
+    if isinstance(email, str) and email and claims.get("email_verified") is True:
         names.append(("email", email.lower()))
     return names
 
@@ -73,9 +77,10 @@ class SessionTokenCache(SealedCache, SessionTokenStore):
         if store is None:
             store = MemorySessionTokenStore()
         if cache_key_provider is None and isinstance(store, MemoryRecordStore):
-            cache_key_provider = RandomCacheKeyProvider()
+            cache_key_provider = store.key_provider()
         elif cache_key_provider is None:
-            _log.warning(
+            warn_once(
+                _log, "oidc_caep_risc.session_cache.unencrypted",
                 "oidc_caep_risc: the session store you supplied keeps tokens unencrypted; "
                 "pass cache_key_provider= (a StaticCacheKeyProvider or CallbackCacheKeyProvider) to seal them"
             )

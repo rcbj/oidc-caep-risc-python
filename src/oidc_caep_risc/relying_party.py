@@ -22,7 +22,7 @@ from .id_token import fetch_jwks, validate_id_token
 from .backchannel import send
 from .pkce import code_challenge_s256, random_token
 from .session_cache import SessionTokenCache
-from .token_cache import TokenSet
+from .token_cache import REDACTED, TokenSet, redact
 
 _FRONT = ("access_token", "id_token", "refresh_token", "token_type")
 
@@ -252,8 +252,8 @@ class RelyingParty:
                 "client_id": self.config["clientId"],
                 "request_uri": request_uri,
             })
-            return {**transaction, "url": url}
-        return {**transaction, "url": _with_query(self.metadata["authorization_endpoint"], params)}
+            return AuthorizationTransaction({**transaction, "url": url})
+        return AuthorizationTransaction({**transaction, "url": _with_query(self.metadata["authorization_endpoint"], params)})
 
     def complete(self, callback, transaction, session_id=None):
         """Exchanges the code from the redirect URI. A code is accepted once.
@@ -652,6 +652,21 @@ def _with_query(base, params):
     parts = urlsplit(base)
     query = urlencode(list(params.items()))
     return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", query, ""))
+
+
+class AuthorizationTransaction(TokenSet):
+    """What authorize() returns: an ordinary dict to the application (keep it until complete),
+    whose repr and str hide state, nonce and code_verifier, and the query of url, which carries
+    state and nonce too."""
+
+    def __repr__(self):
+        shown = redact(dict(self))
+        url = shown.get("url")
+        if isinstance(url, str) and "?" in url:
+            shown["url"] = url.split("?", 1)[0] + "?" + REDACTED
+        return f"AuthorizationTransaction({shown!r})"
+
+    __str__ = __repr__
 
 
 def _login_from(tokens, claims):
