@@ -33,11 +33,16 @@ class _TokenRemovalPending(Exception):
 # its deadline (the absolute lifetime of what it removes) passes. A poll spends at most
 # LOCAL_RETRIES_PER_POLL entries or LOCAL_RETRIES_PER_POLL_SEC seconds on it, and an entry that
 # fails again goes to the back, so every entry gets its turn. Each entry carries the SET's iat
-# (or the time it arrived) and removes only what was created at or before it.
+# (or the time it arrived) and removes only what was created at or before it, plus
+# RETRY_CLOCK_TOLERANCE_SEC.
 LOCAL_RETRIES_MAX = 10_000
 LOCAL_RETRIES_PER_POLL = 100
 LOCAL_RETRIES_PER_POLL_SEC = 2.0
 LOCAL_RETRY_DEFAULT_SEC = 30 * 24 * 3600
+# The transmitter's clock and this one can differ: a retried removal also ends what was created
+# up to this long after the SET's iat. Signing a re-sign-in within it out once more is the safer
+# error. SignalsReceiver(retry_clock_tolerance_sec=...) changes it.
+RETRY_CLOCK_TOLERANCE_SEC = 60.0
 
 
 class _RemovalRefused(Exception):
@@ -154,7 +159,8 @@ class SignalsReceiver:
     def __init__(self, transmitter, on_end_sessions, tls=None, headers=None, events_requested=None,
                  end_on=None, session_index=None, description=None, poll_interval_ms=5000, max_events=50, log=None,
                  relying_party=None, scope="ssf.manage", on_error=None, add_subjects=True,
-                 remove_tokens_on=None, token_removal_retry_sec=TOKEN_REMOVAL_RETRY_SEC):
+                 remove_tokens_on=None, token_removal_retry_sec=TOKEN_REMOVAL_RETRY_SEC,
+                 retry_clock_tolerance_sec=RETRY_CLOCK_TOLERANCE_SEC):
         """relying_party: the RelyingParty whose client-credentials token (scope) authorizes every
         call to the transmitter. A DPoP-bound token goes with a DPoP proof on each call, and the
         sessions an event ends are also removed from that client's session token cache. Without
@@ -205,6 +211,7 @@ class SignalsReceiver:
         self._errs = {}
         self._windows = _FailureWindows()
         self._removal_retry_sec = float(token_removal_retry_sec)
+        self._retry_tolerance_sec = float(retry_clock_tolerance_sec)
         self._retries = _LocalRetries(self._log)
         self._refused_removals = 0  # in the SET being handled; the poll thread only
         self._handlers = {}
@@ -524,7 +531,8 @@ class SignalsReceiver:
         events = payload.get("events")
         if not isinstance(events, dict) or not events:
             raise OidcError("validation", "the SET carries no events")
-        when = _set_time(payload, time.time())
+        # Toward revocation: a retry also ends what was created up to the tolerance after it.
+        when = _set_time(payload, time.time()) + self._retry_tolerance_sec
         for event_type, body in events.items():
             subject = subject_of(payload.get("sub_id") if payload.get("sub_id") is not None else (body or {}).get("subject"), self._config["issuer"])
             sessions = self._sessions_for(event_type, subject)

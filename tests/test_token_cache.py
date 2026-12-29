@@ -799,11 +799,13 @@ def test_a_removal_refused_while_a_key_was_away_is_applied_when_the_key_comes_ba
     assert _left(rp_b) == {"alice-1", "alice-2", "bob-1"}
     signals["receiver"].poll_once()  # still away: kept on the list
     assert len(signals["receiver"]._retries) == 1
-    rp_b.sessions._clock = lambda: time.time() + 5  # a sign-in after the SET
+    rp_b.sessions._clock = lambda: time.time() + 30  # within the 60 s clock tolerance: ended too
+    rp_b.remember_session("alice-4", _login("urn:uuid:alice", "IDP-A4", "AT-a4", email="alice@example.com"))
+    rp_b.sessions._clock = lambda: time.time() + 120  # a sign-in well after the SET: kept
     rp_b.remember_session("alice-3", _login("urn:uuid:alice", "IDP-A3", "AT-a3", email="alice@example.com"))
     away["on"] = False
     signals["receiver"].poll_once()
-    assert _left(rp_b) == {"alice-3", "bob-1"}, "only what was signed in at or before the SET"
+    assert _left(rp_b) == {"alice-3", "bob-1"}, "only what was signed in by the SET's iat plus the tolerance"
     assert len(signals["receiver"]._retries) == 0
 
 
