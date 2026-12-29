@@ -799,9 +799,11 @@ def test_a_removal_refused_while_a_key_was_away_is_applied_when_the_key_comes_ba
     assert _left(rp_b) == {"alice-1", "alice-2", "bob-1"}
     signals["receiver"].poll_once()  # still away: kept on the list
     assert len(signals["receiver"]._retries) == 1
+    rp_b.sessions._clock = lambda: time.time() + 5  # a sign-in after the SET
+    rp_b.remember_session("alice-3", _login("urn:uuid:alice", "IDP-A3", "AT-a3", email="alice@example.com"))
     away["on"] = False
     signals["receiver"].poll_once()
-    assert _left(rp_b) == {"bob-1"}
+    assert _left(rp_b) == {"alice-3", "bob-1"}, "only what was signed in at or before the SET"
     assert len(signals["receiver"]._retries) == 0
 
 
@@ -983,7 +985,7 @@ def test_a_failed_forget_while_ending_sessions_leaves_the_set_to_be_delivered_ag
         assert rp.session("alice-1") is None
         receiver.poll_once()
         assert jti in stub["acked"]
-        assert ended == [["alice-1"], ["alice-1"]], "ended on each delivery"
+        assert ended == [["alice-1"]], "the callback runs once, after the removals succeed"
     finally:
         stub["close"]()
 
@@ -1059,3 +1061,70 @@ def test_invalid_grant_whose_re_read_cannot_open_the_entry_says_so():
     with pytest.raises(OidcError, match="could not be read again"):
         rp.access_token_for("s")
     assert rp.sessions.store.get(rp.sessions.slot("s")) is not None
+
+
+def test_the_failure_windows_hold_as_many_as_the_retry_list_and_an_evicted_jti_is_past_the_bound():
+    from oidc_caep_risc.ssf import receiver as receiver_module
+
+    assert receiver_module._FailureWindows()._limit == receiver_module.LOCAL_RETRIES_MAX
+    windows = receiver_module._FailureWindows(limit=2)
+    assert windows.first("a", 10.0) == 10.0
+    windows.first("b", 11.0)
+    windows.first("c", 12.0)  # evicts "a"
+    assert windows.first("a", 13.0) == float("-inf")
+    assert windows.first("c", 14.0) == 12.0
+    windows.done("a")
+    assert windows.first("a", 15.0) == 15.0
+
+
+def test_a_poll_spends_a_bounded_turn_on_the_retry_list_and_every_entry_gets_one():
+    from oidc_caep_risc.ssf import receiver as receiver_module
+
+    tried = []
+
+    def failing(name):
+        def remove():
+            tried.append(name)
+            raise ConnectionError("down")
+        return remove
+
+    retries = receiver_module._LocalRetries(_Quiet(), per_poll=3)
+    for name in "abcde":
+        retries.add("e", failing(name), float("inf"))
+    retries.run(0.0)
+    assert tried == ["a", "b", "c"]
+    retries.run(0.0)
+    assert tried == ["a", "b", "c", "d", "e", "a"]
+    assert len(retries) == 5
+    idle = receiver_module._LocalRetries(_Quiet(), per_poll_sec=0)
+    idle.add("e", failing("x"), float("inf"))
+    idle.run(0.0)
+    assert "x" not in tried
+
+
+def test_the_librarys_removals_run_before_a_callback_that_throws_and_the_set_is_acknowledged():
+    from test_ssf import _session
+
+    stub = _start_transmitter()
+    stub["state"]["dpop"] = True
+    try:
+        rp = _rp(store=_CasStore(), provider=_static(), metadata=_metadata(stub["url"], dpop=True))
+        seen_at_callback = []
+
+        def on_end(ids, event):
+            seen_at_callback.append([rp.session(local_id) for local_id in ids])
+            raise RuntimeError("the application's callback failed")
+
+        receiver = SignalsReceiver(transmitter=stub["url"], relying_party=rp, remove_tokens_on=[], on_end_sessions=on_end,
+                                   poll_interval_ms=60_000, log=_Quiet())
+        receiver.start()
+        receiver.stop()
+        receiver.track(_session("alice-1", "alice", "IDP-A1"))
+        rp.remember_session("alice-1", _login("urn:uuid:alice", "IDP-A1"))
+        jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub))
+        receiver.poll_once()
+        receiver.poll_once()
+        assert seen_at_callback == [[None]], "removed before the callback ran"
+        assert jti in stub["acked"] and jti not in stub["errs"]
+    finally:
+        stub["close"]()

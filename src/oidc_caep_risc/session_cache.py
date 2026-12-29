@@ -88,20 +88,21 @@ class SessionTokenCache(SealedCache, SessionTokenStore):
                          idle_timeout_ms=idle_timeout_ms, absolute_lifetime_ms=absolute_lifetime_ms,
                          index=_index_names, clock=clock)
 
-    def revoke(self, person=None, email=None, idp_session=None, session_only=False):
+    def revoke(self, person=None, email=None, idp_session=None, session_only=False, created_before=None):
         """Removes the entries a Shared Signals subject names; returns the count.
 
         With idp_session and session_only (CAEP session-revoked naming a session), only the
         entries of that provider session. Otherwise every entry of the person and of the email,
-        and of the provider session when one is named.
+        and of the provider session when one is named. With created_before (seconds since the
+        epoch), only the entries signed in at or before it.
         """
         if idp_session and session_only:
-            return self.remove_by("sid", idp_session)
+            return self.remove_by("sid", idp_session, created_before=created_before)
         removed = 0
         if idp_session:
-            removed += self.remove_by("sid", idp_session)
+            removed += self.remove_by("sid", idp_session, created_before=created_before)
         if person:
-            removed += self.remove_by("sub", person)
+            removed += self.remove_by("sub", person, created_before=created_before)
         if email:
-            removed += self.remove_by("email", str(email).lower())
+            removed += self.remove_by("email", str(email).lower(), created_before=created_before)
         return removed

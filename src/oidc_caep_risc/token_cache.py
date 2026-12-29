@@ -571,6 +571,27 @@ class SealedCache:
         self._unlist(slot, body.get("entry"))
         return True
 
+    def delete_if_created_by(self, key, when):
+        """Deletes the entry only while it was written (set) at or before when, in seconds since
+        the epoch, compared to the second. True when it was removed. An entry under a key id
+        this process does not hold raises KeyUnavailableError: its age cannot be judged."""
+        return self.delete_slot_created_by(self.slot(key), when)
+
+    def delete_slot_created_by(self, slot, when):
+        """delete_if_created_by() for a slot."""
+        for _ in range(_CAS_ATTEMPTS):
+            body, version = self._read_slot(slot)
+            if body is None and version is None:
+                return False
+            if body is None:
+                raise KeyUnavailableError("an entry is sealed under a key this process does not hold")
+            if int(float(body.get("created_at") or 0)) > float(when):
+                return False
+            if self._cas(slot, version, None):
+                self._unlist(slot, body.get("entry"))
+                return True
+        raise CacheContentionError("the cache entry kept changing while it was being removed")
+
     def delete_slot(self, slot):
         """Removes whatever the slot holds, and its index listings. Absent is not an error."""
         for _ in range(_CAS_ATTEMPTS):
@@ -650,10 +671,19 @@ class SealedCache:
         body, _version = self._read_index(index_slot(self._provider, kind, str(value)))
         return list(body.get("slots") or []) if body else []
 
-    def remove_by(self, kind, value):
-        """Deletes every entry listed under one index name. Returns how many were removed."""
+    def remove_by(self, kind, value, created_before=None):
+        """Deletes every entry listed under one index name. Returns how many were removed.
+
+        With created_before (seconds since the epoch), only the entries written at or before
+        it: an entry made later (a sign-in after the event) is kept, with its listing."""
         removed = 0
         for slot in self.slots_for(kind, value):
+            if created_before is not None:
+                if self.delete_slot_created_by(slot, created_before):
+                    removed += 1
+                elif self.store.get(slot) is None:
+                    self._edit_index(index_slot(self._provider, kind, str(value)), remove=slot, name=(kind, str(value)))
+                continue
             if self.delete_slot(slot):
                 removed += 1
             else:
