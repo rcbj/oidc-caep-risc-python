@@ -323,3 +323,21 @@ def test_an_oversized_token_is_refused_with_its_own_message():
 def test_a_post_quantum_token_fits_the_limits():
     for name in ("SLH-DSA-SHA2-128s.json", "ML-DSA-87.json", "ML-DSA-87-Ed448-draft03.json"):
         assert not jose.jws_oversized(_jws(name)["token"])
+
+
+def test_an_unreadable_composite_key_gets_the_fixed_message(caplog):
+    import logging
+
+    from oidc_caep_risc import OidcError
+
+    vector = _jws("ML-DSA-44-ES256-draft07.json")
+    key = dict(vector["jwks"]["keys"][0])
+    raw = bytearray(base64.urlsafe_b64decode(key["pub"] + "=" * (-len(key["pub"]) % 4)))
+    raw[-1] ^= 0x01  # y no longer on P-256
+    key["pub"] = base64.urlsafe_b64encode(bytes(raw)).rstrip(b"=").decode()
+    with caplog.at_level(logging.DEBUG, logger="oidc_caep_risc.sigalgs"):
+        with pytest.raises(OidcError) as caught:
+            verify_compact_jws(vector["token"], [key])
+    assert caught.value.code == "signature"
+    assert str(caught.value).endswith("cannot be read: the ML-DSA-44-ES256 key is not a valid public key")
+    assert any("could not be loaded" in record.getMessage() for record in caplog.records)
