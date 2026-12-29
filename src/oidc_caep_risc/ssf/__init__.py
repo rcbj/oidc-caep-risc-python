@@ -5,6 +5,7 @@
 from .events import (
     CAEP_EVENTS,
     DEFAULT_ENDING_EVENTS,
+    DEFAULT_TOKEN_REMOVING_EVENTS,
     DEFAULT_EVENTS_REQUESTED,
     EVENT,
     RISC_EVENTS,
@@ -17,6 +18,7 @@ from .session_index import MemorySessionIndex, tracked_from_login
 __all__ = [
     "CAEP_EVENTS",
     "DEFAULT_ENDING_EVENTS",
+    "DEFAULT_TOKEN_REMOVING_EVENTS",
     "DEFAULT_EVENTS_REQUESTED",
     "EVENT",
     "RISC_EVENTS",

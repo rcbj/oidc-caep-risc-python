@@ -1,0 +1,584 @@
+# SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+# SPDX-License-Identifier: MIT
+"""The session token cache: sealed entries, key providers, hashed slots, lifetimes,
+compare-and-set refresh, Shared Signals revocation through the store, and redaction."""
+
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from oidc_caep_risc import (
+    EVENT,
+    CallbackCacheKeyProvider,
+    MemorySessionTokenStore,
+    OidcError,
+    RandomCacheKeyProvider,
+    RelyingParty,
+    SessionTokenCache,
+    SessionTokenStore,
+    SignalsReceiver,
+    StaticCacheKeyProvider,
+    TokenSet,
+)
+from oidc_caep_risc.token_cache import AAD_LABEL, DEFAULT_ABSOLUTE_LIFETIME_MS, DEFAULT_IDLE_TIMEOUT_MS
+
+from test_ssf import _Quiet, _deliver, _start_transmitter
+
+KEY_1 = bytes(range(32))
+KEY_2 = bytes(range(32, 64))
+INDEX = bytes(range(64, 96))
+SECRET = "a-client-secret-that-is-long-enough-for-every-hmac-alg-0123456789"
+
+
+def _metadata(base="https://op.example", dpop=False):
+    doc = {
+        "issuer": base,
+        "authorization_endpoint": f"{base}/authorize",
+        "token_endpoint": f"{base}/token",
+        "jwks_uri": f"{base}/jwks",
+        "response_types_supported": ["code"],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["RS256"],
+    }
+    if dpop:
+        doc["dpop_signing_alg_values_supported"] = ["ES256"]
+    return doc
+
+
+def _rp(store=None, provider=None, metadata=None, **over):
+    config = {
+        "clientId": "my-app",
+        "clientSecret": SECRET,
+        "tokenEndpointAuthMethod": "client_secret_basic",
+        "redirectUri": "http://localhost:3000/callback",
+        "scopes": "openid ssf.manage",
+    }
+    config.update(over)
+    return RelyingParty(config, metadata or _metadata(), session_store=store, cache_key_provider=provider)
+
+
+def _login(person="alice", sid="IDP-1", token="AT-1", refresh="RT-1", expires_in=600, email=None):
+    login = {
+        "subject": person, "issuer": "https://op.example", "claims": {"sub": person},
+        "access_token": token, "id_token": "ID-" + token, "token_type": "Bearer",
+        "refresh_token": refresh, "expires_at": time.time() + expires_in,
+    }
+    if sid:
+        login["sid"] = sid
+    if email:
+        login["email"] = email
+    return login
+
+
+def _static():
+    return StaticCacheKeyProvider({"k1": KEY_1}, "k1", INDEX)
+
+
+class _JsonStore(SessionTokenStore):
+    """An application store without compare_and_set, holding JSON text as Redis or SQL would."""
+
+    def __init__(self):
+        self.rows = {}
+        self.lock = threading.Lock()
+
+    def get(self, slot):
+        with self.lock:
+            raw = self.rows.get(slot)
+        return json.loads(raw) if raw else None
+
+    def set(self, slot, record):
+        with self.lock:
+            self.rows[slot] = json.dumps(record)
+
+    def delete(self, slot):
+        with self.lock:
+            self.rows.pop(slot, None)
+
+
+class _CasStore(_JsonStore):
+    def compare_and_set(self, slot, expected_version, record):
+        with self.lock:
+            raw = self.rows.get(slot)
+            have = json.loads(raw)["version"] if raw else None
+            if (raw is None) != (expected_version is None) or have != expected_version:
+                return False
+            if record is None:
+                self.rows.pop(slot, None)
+            else:
+                self.rows[slot] = json.dumps(record)
+            return True
+
+
+# -- 1, 2: sealed entries and key providers ----------------------------------------------------
+
+
+def test_the_default_store_is_sealed_with_a_random_key_and_holds_no_token_or_identifier():
+    rp = _rp()
+    assert isinstance(rp.sessions, SessionTokenCache) and rp.sessions.encrypted
+    rp.remember_session("browser-1", _login(email="Alice@Example.com"))
+    dumped = json.dumps({slot: rp.sessions.store.get(slot) for slot in rp.sessions.store.slots()})
+    for clear in ("AT-1", "RT-1", "ID-AT-1", "browser-1", "alice", "IDP-1", "alice@example.com"):
+        assert clear not in dumped
+    record = rp.sessions.store.get(rp.sessions.slot("browser-1"))
+    assert set(record) == {"v", "kid", "nonce", "ct", "version"} and record["v"] == 1
+    assert len(base64.urlsafe_b64decode(record["nonce"] + "==")) == 12
+    assert rp.session("browser-1")["access_token"] == "AT-1"
+    # Two clients never share the random key.
+    assert _rp().sessions._provider.current()[1] != rp.sessions._provider.current()[1]
+
+
+def test_a_fresh_nonce_per_write():
+    cache = SessionTokenCache(_CasStore(), cache_key_provider=_static())
+    nonces = set()
+    for _ in range(50):
+        cache.set("s", _login())
+        nonces.add(cache.store.get(cache.slot("s"))["nonce"])
+    assert len(nonces) == 50
+
+
+def test_an_envelope_moved_to_another_slot_or_tampered_with_does_not_open_and_is_deleted():
+    store = _CasStore()
+    cache = SessionTokenCache(store, cache_key_provider=_static())
+    cache.set("s1", _login())
+    cache.set("s2", _login(person="bob", sid="IDP-2", token="AT-2"))
+    moved = store.get(cache.slot("s1"))
+    store.set(cache.slot("s2"), moved)
+    assert cache.get("s2") is None
+    assert store.get(cache.slot("s2")) is None
+    record = store.get(cache.slot("s1"))
+    ct = bytearray(base64.urlsafe_b64decode(record["ct"] + "=="))
+    ct[0] ^= 1
+    record["ct"] = base64.urlsafe_b64encode(bytes(ct)).rstrip(b"=").decode()
+    store.set(cache.slot("s1"), record)
+    assert cache.get("s1") is None
+    assert store.get(cache.slot("s1")) is None
+    # Another namespace (the AAD) does not open it either.
+    cache.set("s3", _login())
+    other = SessionTokenCache(store, cache_key_provider=_static(), namespace="another-app")
+    assert other.get("s3") is None
+
+
+def test_rotation_writes_with_the_current_key_and_reads_by_kid():
+    store = _CasStore()
+    old = SessionTokenCache(store, cache_key_provider=_static())
+    old.set("s-old", _login())
+    rotated = SessionTokenCache(store, cache_key_provider=StaticCacheKeyProvider({"k1": KEY_1, "k2": KEY_2}, "k2", INDEX))
+    assert rotated.get("s-old")["access_token"] == "AT-1"
+    rotated.set("s-new", _login(token="AT-2"))
+    assert store.get(rotated.slot("s-new"))["kid"] == "k2"
+    retired = SessionTokenCache(store, cache_key_provider=StaticCacheKeyProvider({"k2": KEY_2}, "k2", INDEX))
+    assert retired.get("s-new")["access_token"] == "AT-2"
+    assert retired.get("s-old") is None, "an entry under a retired key is no session"
+
+
+def test_a_callback_provider_for_a_kms():
+    calls = []
+
+    def current():
+        calls.append("current")
+        return "kms-1", base64.urlsafe_b64encode(KEY_1).rstrip(b"=").decode()
+
+    provider = CallbackCacheKeyProvider(current, lambda kid: KEY_1 if kid == "kms-1" else None, INDEX)
+    cache = SessionTokenCache(_CasStore(), cache_key_provider=provider)
+    cache.set("s", _login())
+    assert cache.get("s")["access_token"] == "AT-1" and calls
+
+
+def test_an_application_store_without_a_provider_stays_unencrypted_with_one_warning(caplog):
+    store = _JsonStore()
+    with caplog.at_level(logging.WARNING):
+        rp = _rp(store=store)
+    warnings = [r for r in caplog.records if "cache_key_provider" in r.getMessage()]
+    assert len(warnings) == 1
+    rp.remember_session("s", _login())
+    record = store.get(rp.sessions.slot("s"))
+    assert record["v"] == 0 and record["body"]["entry"]["access_token"] == "AT-1"
+    assert rp.access_token_for("s")["access_token"] == "AT-1"
+    # The slot is SHA-256 of the identifier when there is no provider.
+    assert rp.sessions.slot("s") == base64.urlsafe_b64encode(hashlib.sha256(b"s").digest()).rstrip(b"=").decode()
+
+
+def test_with_a_provider_a_plaintext_or_legacy_entry_is_no_session_and_is_deleted():
+    store = _JsonStore()
+    plain = SessionTokenCache(store)
+    keyed = SessionTokenCache(store, cache_key_provider=_static())
+    slot = keyed.slot("s")
+    store.set(slot, {"v": 0, "version": 1, "body": {"version": 1, "entry": _login()}})
+    assert keyed.get("s") is None and store.get(slot) is None
+    store.set(slot, _login())  # what an older release kept: the sign-in itself
+    assert keyed.get("s") is None and store.get(slot) is None
+    keyed.set("s", _login())
+    assert plain.get(plain.slot("s")) is None  # an envelope is never read as plaintext
+
+
+def test_the_default_path_works_with_every_option_off():
+    rp = _rp(idleTimeout=0, absoluteLifetime=0)
+    rp.remember_session("s", _login())
+    assert rp.access_token_for("s")["access_token"] == "AT-1"
+    rp.forget_session("s")
+    assert rp.session("s") is None and len(rp.sessions.store) == 0
+    assert _rp().config["idleTimeout"] == DEFAULT_IDLE_TIMEOUT_MS == 86_400_000
+    assert _rp().config["absoluteLifetime"] == DEFAULT_ABSOLUTE_LIFETIME_MS == 2_592_000_000
+    with pytest.raises(OidcError, match="idleTimeout"):
+        _rp(idleTimeout=-1)
+
+
+# -- 3: hashed slots --------------------------------------------------------------------------
+
+
+def test_slots_and_index_slots_are_hmacs_of_the_identifier():
+    cache = SessionTokenCache(_CasStore(), cache_key_provider=_static())
+    want = base64.urlsafe_b64encode(hmac.new(INDEX, b"browser-1", hashlib.sha256).digest()).rstrip(b"=").decode()
+    assert cache.slot("browser-1") == want
+    cache.set("browser-1", _login(email="A@x.example"))
+    slots = set(cache.store.rows)
+    for kind, value in (("sub", "alice"), ("sid", "IDP-1"), ("email", "a@x.example")):
+        name = f"{kind}\0{value}".encode()
+        assert "i." + base64.urlsafe_b64encode(hmac.new(INDEX, name, hashlib.sha256).digest()).rstrip(b"=").decode() in slots
+    assert cache.slots_for("sub", "alice") == [want]
+
+
+# -- 5: lifetimes -----------------------------------------------------------------------------
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 1_000_000.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_idle_timeout_and_absolute_lifetime_are_checked_at_read():
+    clock = _Clock()
+    cache = SessionTokenCache(_CasStore(), cache_key_provider=_static(), idle_timeout_ms=3_600_000,
+                              absolute_lifetime_ms=10_800_000, clock=clock)
+    cache.set("s", _login())
+    clock.now += 3_000
+    assert cache.get("s") is not None
+    clock.now += 3_000
+    assert cache.get("s") is not None, "used within the idle timeout"
+    clock.now += 3_601
+    assert cache.get("s") is None, "idle for longer than the idle timeout"
+    assert cache.store.rows == {}, "an expired entry and its index listings are deleted"
+    cache.set("t", _login())
+    for _ in range(5):
+        clock.now += 2_400
+        assert cache.get("t") is not None
+    clock.now += 2_401
+    assert cache.get("t") is None, "older than the absolute lifetime"
+
+
+def test_zero_turns_a_lifetime_off():
+    clock = _Clock()
+    cache = SessionTokenCache(_CasStore(), cache_key_provider=_static(), idle_timeout_ms=0,
+                              absolute_lifetime_ms=0, clock=clock)
+    cache.set("s", _login())
+    clock.now += 400 * 86_400
+    assert cache.get("s") is not None
+
+
+def test_last_used_is_written_back_at_most_once_a_minute():
+    clock = _Clock()
+    cache = SessionTokenCache(_CasStore(), cache_key_provider=_static(), clock=clock)
+    cache.set("s", _login())
+    _entry, first = cache.read("s")
+    for _ in range(20):
+        clock.now += 2
+        assert cache.read("s")[1] == first
+    clock.now += 30
+    assert cache.read("s")[1] == first + 1
+
+
+# -- 6: refresh -------------------------------------------------------------------------------
+
+
+def _expiring(**over):
+    return _login(expires_in=5, **over)
+
+
+def _refreshed(refresh_token, previous, token="AT-new", rotated="RT-new"):
+    out = dict(previous)
+    out.update(access_token=token, refresh_token=rotated, expires_at=time.time() + 600)
+    return out
+
+
+def test_refresh_is_single_flight_for_many_callers():
+    rp = _rp()
+    calls = []
+    lock = threading.Lock()
+
+    def slow(refresh_token, scope=None, previous=None):
+        with lock:
+            calls.append(refresh_token)
+        time.sleep(0.05)
+        return _refreshed(refresh_token, previous)
+
+    rp.refresh = slow
+    for round_number in range(10):
+        rp.remember_session("s", _expiring())
+        calls.clear()
+        barrier = threading.Barrier(12)
+        out = []
+
+        def use():
+            barrier.wait()
+            out.append(rp.access_token_for("s")["access_token"])
+
+        threads = [threading.Thread(target=use) for _ in range(12)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        assert calls == ["RT-1"], f"round {round_number}: {calls}"
+        assert out == ["AT-new"] * 12
+
+
+def test_an_invalid_grant_after_another_process_rotated_uses_the_new_tokens():
+    store = _CasStore()
+    first = _rp(store=store, provider=_static())
+    second = _rp(store=store, provider=_static())
+    first.remember_session("s", _expiring())
+
+    def lost_race(refresh_token, scope=None, previous=None):
+        # The other process rotates the refresh token while this request is out.
+        second.refresh = lambda rt, scope=None, previous=None: _refreshed(rt, previous, token="AT-2", rotated="RT-2")
+        second.access_token_for("s")
+        raise OidcError("protocol", "invalid_grant: the refresh token was already used", oauth_error="invalid_grant")
+
+    first.refresh = lost_race
+    assert first.access_token_for("s")["access_token"] == "AT-2"
+    assert first.session("s")["refresh_token"] == "RT-2"
+
+
+def test_an_invalid_grant_with_no_rotation_signs_the_session_out():
+    rp = _rp()
+    rp.remember_session("s", _expiring())
+
+    def refused(refresh_token, scope=None, previous=None):
+        raise OidcError("protocol", f"invalid_grant for {refresh_token}", oauth_error="invalid_grant")
+
+    rp.refresh = refused
+    with pytest.raises(OidcError, match="removed") as caught:
+        rp.access_token_for("s")
+    assert "RT-1" not in str(caught.value)
+    assert rp.session("s") is None
+
+
+def test_a_rotation_by_another_process_wins_the_compare_and_set():
+    store = _CasStore()
+    first = _rp(store=store, provider=_static())
+    second = _rp(store=store, provider=_static())
+    first.remember_session("s", _expiring())
+
+    def racing(refresh_token, scope=None, previous=None):
+        second.refresh = lambda rt, scope=None, previous=None: _refreshed(rt, previous, token="AT-2", rotated="RT-2")
+        second.access_token_for("s")
+        return _refreshed(refresh_token, previous, token="AT-1b", rotated="RT-1b")
+
+    first.refresh = racing
+    assert first.access_token_for("s")["access_token"] == "AT-2"
+    assert second.session("s")["refresh_token"] == "RT-2"
+
+
+@pytest.mark.parametrize("store_kind", ["memory", "cas", "plain"])
+def test_sign_out_and_revocation_racing_a_refresh_never_resurrect_an_entry(store_kind):
+    store = {"memory": MemorySessionTokenStore, "cas": _CasStore, "plain": _JsonStore}[store_kind]()
+    provider = _static()
+    for round_number in range(25):
+        first = _rp(store=store, provider=provider)
+        second = _rp(store=store, provider=provider)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow(refresh_token, scope=None, previous=None):
+            entered.set()
+            release.wait(5)
+            return _refreshed(refresh_token, previous)
+
+        first.refresh = slow
+        first.remember_session("s", _expiring())
+        result = {}
+
+        def use():
+            try:
+                result["token"] = first.access_token_for("s")
+            except OidcError as err:
+                result["error"] = err
+
+        user = threading.Thread(target=use)
+        user.start()
+        assert entered.wait(5)
+        if round_number % 2:
+            second.sessions.revoke(person="alice")
+        else:
+            second.forget_session("s")
+        release.set()
+        user.join(5)
+        assert first.session("s") is None, f"round {round_number}: the refresh brought the entry back"
+        assert "error" in result
+
+
+def test_two_caches_over_one_store_under_barrier_started_writers():
+    store = MemorySessionTokenStore()
+    provider = _static()
+    caches = [SessionTokenCache(store, cache_key_provider=provider) for _ in range(2)]
+    for round_number in range(20):
+        barrier = threading.Barrier(16)
+        errors = []
+
+        def run(index):
+            barrier.wait()
+            try:
+                cache = caches[index % 2]
+                sid = f"s-{index % 4}"
+                if index % 3 == 0:
+                    cache.delete(sid)
+                else:
+                    cache.set(sid, _login(sid=f"IDP-{index % 4}"))
+                    cache.get(sid)
+            except Exception as err:  # noqa: BLE001
+                errors.append(err)
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(16)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        assert errors == []
+        live = {f"s-{n}" for n in range(4) if caches[0].get(f"s-{n}") is not None}
+        listed = set(caches[1].slots_for("sub", "alice"))
+        assert {caches[0].slot(sid) for sid in live} <= listed, f"round {round_number}"
+        for sid in live:
+            caches[1].delete(sid)
+        assert caches[0].slots_for("sub", "alice") == [] or all(
+            store.get(slot) is None for slot in caches[0].slots_for("sub", "alice"))
+
+
+# -- 4: Shared Signals remove entries through the store ---------------------------------------
+
+
+@pytest.fixture()
+def signals():
+    stub = _start_transmitter()
+    stub["state"]["dpop"] = True
+    store = _CasStore()
+    provider = _static()
+    rp_a = _rp(store=store, provider=provider, metadata=_metadata(stub["url"], dpop=True))
+    rp_b = _rp(store=store, provider=provider, metadata=_metadata(stub["url"], dpop=True))
+    receiver = SignalsReceiver(transmitter=stub["url"], relying_party=rp_a, on_end_sessions=lambda ids, event: None,
+                               poll_interval_ms=60_000, log=_Quiet())
+    receiver.start()
+    receiver.stop()
+    yield {"stub": stub, "a": rp_a, "b": rp_b, "receiver": receiver}
+    stub["close"]()
+
+
+def _seed(rp):
+    # Signed in on the OTHER process: the receiver's process never saw these sessions.
+    rp.remember_session("alice-1", _login("urn:uuid:alice", "IDP-A1", "AT-a1", email="alice@example.com"))
+    rp.remember_session("alice-2", _login("urn:uuid:alice", "IDP-A2", "AT-a2", email="alice@example.com"))
+    rp.remember_session("bob-1", _login("urn:uuid:bob", "IDP-B1", "AT-b1", email="bob@example.com"))
+
+
+def _left(rp):
+    return {sid for sid in ("alice-1", "alice-2", "bob-1") if rp.session(sid) is not None}
+
+
+def _alice(stub):
+    return {"format": "iss_sub", "iss": stub["url"], "sub": "urn:uuid:alice"}
+
+
+def test_session_revoked_naming_a_session_removes_only_that_session(signals):
+    stub, rp_a, rp_b = signals["stub"], signals["a"], signals["b"]
+    _seed(rp_b)
+    seen = []
+    signals["receiver"].on("*", seen.append)
+    _deliver(stub, EVENT["sessionRevoked"], {"format": "complex", "user": _alice(stub),
+                                             "session": {"format": "opaque", "id": "IDP-A1"}})
+    signals["receiver"].poll_once()
+    assert _left(rp_b) == {"alice-2", "bob-1"}
+    assert _left(rp_a) == {"alice-2", "bob-1"}
+    assert seen[-1]["tokens_removed"] == 1
+
+
+@pytest.mark.parametrize("event", [
+    "sessionRevoked", "credentialChange", "tokenClaimsChange", "sessionsRevoked", "accountDisabled",
+    "accountPurged", "credentialCompromise", "identifierChanged",
+])
+def test_each_event_about_a_person_removes_all_of_that_persons_entries_and_nothing_else(signals, event):
+    stub, rp_b = signals["stub"], signals["b"]
+    _seed(rp_b)
+    _deliver(stub, EVENT[event], _alice(stub))
+    signals["receiver"].poll_once()
+    assert _left(rp_b) == {"bob-1"}
+
+
+def test_an_email_subject_removes_that_email_s_entries(signals):
+    stub, rp_b = signals["stub"], signals["b"]
+    _seed(rp_b)
+    _deliver(stub, EVENT["accountDisabled"], {"format": "email", "email": "Bob@Example.com"})
+    signals["receiver"].poll_once()
+    assert _left(rp_b) == {"alice-1", "alice-2"}
+
+
+def test_an_event_that_removes_nothing_leaves_every_entry(signals):
+    stub, rp_b = signals["stub"], signals["b"]
+    _seed(rp_b)
+    _deliver(stub, EVENT["accountEnabled"], _alice(stub))
+    _deliver(stub, EVENT["assuranceLevelChange"], _alice(stub))
+    signals["receiver"].poll_once()
+    assert _left(rp_b) == {"alice-1", "alice-2", "bob-1"}
+
+
+def test_without_a_receiver_nothing_is_removed():
+    rp = _rp()
+    _seed(rp)
+    assert _left(rp) == {"alice-1", "alice-2", "bob-1"}
+
+
+# -- 8: redaction -----------------------------------------------------------------------------
+
+
+def test_tokens_secrets_and_keys_never_appear_in_repr_str_or_logs(caplog):
+    caplog.set_level(logging.DEBUG)
+    provider = _static()
+    rp = _rp(provider=provider)
+    rp.remember_session("s", _login())
+    texts = [
+        repr(rp.session("s")), str(rp.session("s")), repr(rp.access_token_for("s")),
+        repr(rp.config), str(rp.config), repr(provider), repr(RandomCacheKeyProvider()),
+        repr(rp.sessions), repr(rp.sessions.store), repr(TokenSet(access_token="AT-1")),
+    ]
+    text = "\n".join(texts + [record.getMessage() for record in caplog.records])
+    for secret in ("AT-1", "RT-1", "ID-AT-1", SECRET, KEY_1.hex(), base64.urlsafe_b64encode(KEY_1).decode()[:20]):
+        assert secret not in text
+    assert "<redacted>" in repr(rp.session("s"))
+    # The sign-in is still an ordinary dict to the application.
+    assert json.loads(json.dumps(rp.session("s")))["access_token"] == "AT-1"
+
+
+def test_the_aad_label_is_the_shared_one():
+    assert AAD_LABEL == "iya-token-cache/v1"
+
+
+# -- 9: the opt-in hardening helper -----------------------------------------------------------
+
+
+def test_harden_process_is_opt_in_and_runs_in_a_child():
+    code = "import json, oidc_caep_risc as m; print(json.dumps(m.harden_process()))"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+                         env=dict(os.environ))
+    assert out.returncode == 0, out.stderr
+    done = json.loads(out.stdout.strip().splitlines()[-1])
+    if sys.platform.startswith("linux"):
+        assert done["rlimit_core"] is True

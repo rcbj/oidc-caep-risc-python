@@ -1,0 +1,572 @@
+# SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+# SPDX-License-Identifier: MIT
+"""Sealed cache entries: AES-256-GCM envelopes, hashed slot keys, lifetimes, compare-and-set.
+
+What a store holds under a slot is a record, a JSON-serializable dict:
+
+    {"v": 1, "kid": ..., "nonce": b64url(12 bytes), "ct": b64url(ciphertext + tag), "version": n}
+
+or, for an application-supplied store with no key provider, the unencrypted form
+
+    {"v": 0, "version": n, "body": {...}}
+
+The plaintext of an envelope is the JSON of {"version", "created_at", "last_used_at", "entry"}.
+The additional authenticated data is the length-prefixed (4-byte big-endian) concatenation of
+the UTF-8 of "iya-token-cache/v1", the namespace, the slot and the key id, so an envelope
+moved to another slot, namespace or key id does not open. A record that does not open is
+treated as no entry and deleted.
+
+The slot is base64url(HMAC-SHA-256(index_key, id)), or base64url(SHA-256(id)) with no key
+provider. A secondary index slot is "i." followed by the same over "<kind>\\0<value>"; "." is
+not in the base64url alphabet, so it can never equal a session's slot.
+
+Python cannot wipe memory reliably: bytes and str are immutable, may be copied by the
+interpreter, and are freed when the garbage collector decides. Keys and tokens are therefore
+kept only as long as the objects that hold them; harden_process() is the opt-in that keeps a
+crash from writing them to a core file.
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import secrets
+import struct
+import sys
+import threading
+import time
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+AAD_LABEL = "iya-token-cache/v1"
+DEFAULT_IDLE_TIMEOUT_MS = 24 * 60 * 60 * 1000
+DEFAULT_ABSOLUTE_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000
+TOUCH_INTERVAL_SEC = 60
+_CAS_ATTEMPTS = 8
+REDACTED = "<redacted>"
+SECRET_FIELDS = frozenset((
+    "access_token", "refresh_token", "id_token", "client_secret", "clientSecret",
+    "privateKeyPem", "dpopKeyPem", "encryptionKeys", "key", "password", "assertion",
+))
+
+_log = logging.getLogger(__name__)
+
+
+def _b64u(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _unb64u(value):
+    if not isinstance(value, str):
+        raise ValueError("not base64url")
+    return base64.urlsafe_b64decode(value + "=" * ((4 - len(value) % 4) % 4))
+
+
+def _key_bytes(value, what):
+    if isinstance(value, str):
+        value = _unb64u(value)
+    if not isinstance(value, (bytes, bytearray)) or len(value) != 32:
+        raise ValueError(f"{what} must be 32 bytes (or their base64url)")
+    return bytes(value)
+
+
+def _secret_name(name):
+    lowered = str(name).lower().replace("_", "")
+    return name in SECRET_FIELDS or any(word in lowered for word in ("secret", "password", "privatekey"))
+
+
+def redact(value):
+    """A copy of value for a log line or a repr: every secret field's value is replaced."""
+    if isinstance(value, dict):
+        return {key: (REDACTED if _secret_name(key) and item not in (None, "") else redact(item))
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact(item) for item in value]
+    return value
+
+
+class TokenSet(dict):
+    """A dict of tokens (a sign-in, an access-token view) whose repr and str hide every token.
+
+    It is an ordinary dict otherwise: json.dumps, ["access_token"] and dict(...) see everything.
+    """
+
+    def __repr__(self):
+        return f"TokenSet({redact(dict(self))!r})"
+
+    __str__ = __repr__
+
+
+class CacheKeyProvider:
+    """Where the keys of sealed entries come from.
+
+    current() is (kid, 32-byte key) for new writes; by_id(kid) is the key of an earlier write,
+    or None once it is retired; index_key() is the stable 32-byte HMAC key of slot keys, which
+    must not change across a rotation (a new one changes every slot, and everyone signs in again).
+    Subclass it to fetch keys from a KMS: the library takes no KMS dependency.
+    """
+
+    def current(self):
+        raise NotImplementedError
+
+    def by_id(self, kid):
+        raise NotImplementedError
+
+    def index_key(self):
+        raise NotImplementedError
+
+    def __repr__(self):
+        return f"{type(self).__name__}(<keys redacted>)"
+
+    __str__ = __repr__
+
+
+class RandomCacheKeyProvider(CacheKeyProvider):
+    """32 random bytes made when it is built, held only in this process's memory, never exported.
+
+    The default for the library's own memory store. Entries die with the process anyway.
+    """
+
+    def __init__(self):
+        self._kid = "mem-" + secrets.token_hex(8)
+        self._key = secrets.token_bytes(32)
+        self._index = secrets.token_bytes(32)
+
+    def current(self):
+        return self._kid, self._key
+
+    def by_id(self, kid):
+        return self._key if kid == self._kid else None
+
+    def index_key(self):
+        return self._index
+
+
+class StaticCacheKeyProvider(CacheKeyProvider):
+    """Keys the application supplies, for a store shared by processes or kept across restarts.
+
+    keys: {kid: 32 bytes or their base64url}; current: the kid new entries are written with;
+    index_key: 32 bytes (or base64url) for slot keys, kept the same across rotations. To rotate,
+    add the new key, make it current, and drop the old one once its entries have expired.
+    """
+
+    def __init__(self, keys, current, index_key):
+        if not isinstance(keys, dict) or not keys:
+            raise ValueError("keys must be a non-empty {kid: key} mapping")
+        self._keys = {str(kid): _key_bytes(key, f"the cache key {kid}") for kid, key in keys.items()}
+        if current not in self._keys:
+            raise ValueError("current must name one of the keys")
+        self._current = current
+        self._index = _key_bytes(index_key, "index_key")
+
+    def current(self):
+        return self._current, self._keys[self._current]
+
+    def by_id(self, kid):
+        return self._keys.get(kid)
+
+    def index_key(self):
+        return self._index
+
+
+class CallbackCacheKeyProvider(CacheKeyProvider):
+    """A provider made of callables, for a KMS or a secret manager the application talks to.
+
+    current: () -> (kid, key); by_id: (kid) -> key or None; index_key: bytes or () -> bytes.
+    """
+
+    def __init__(self, current, by_id, index_key):
+        if not callable(current) or not callable(by_id):
+            raise ValueError("current and by_id must be callables")
+        self._current = current
+        self._by_id = by_id
+        self._index = index_key
+
+    def current(self):
+        kid, key = self._current()
+        return str(kid), _key_bytes(key, "the current cache key")
+
+    def by_id(self, kid):
+        key = self._by_id(kid)
+        return None if key is None else _key_bytes(key, "a cache key")
+
+    def index_key(self):
+        value = self._index() if callable(self._index) else self._index
+        return _key_bytes(value, "index_key")
+
+
+def slot_key(provider, value):
+    """The slot a value is stored under: never the value itself."""
+    data = str(value).encode("utf-8")
+    if provider is None:
+        return _b64u(hashlib.sha256(data).digest())
+    return _b64u(hmac.new(provider.index_key(), data, hashlib.sha256).digest())
+
+
+def index_slot(provider, kind, value):
+    return "i." + slot_key(provider, f"{kind}\0{value}")
+
+
+def _aad(namespace, slot, kid):
+    out = b""
+    for part in (AAD_LABEL, namespace, slot, kid):
+        raw = str(part).encode("utf-8")
+        out += struct.pack(">I", len(raw)) + raw
+    return out
+
+
+def seal(provider, namespace, slot, body):
+    """An envelope for body (a dict with an int "version")."""
+    kid, key = provider.current()
+    nonce = secrets.token_bytes(12)
+    plain = json.dumps(body, separators=(",", ":")).encode("utf-8")
+    ct = AESGCM(key).encrypt(nonce, plain, _aad(namespace, slot, kid))
+    return {"v": 1, "kid": kid, "nonce": _b64u(nonce), "ct": _b64u(ct), "version": body["version"]}
+
+
+def open_record(provider, namespace, slot, record):
+    """The body of a record, or None when it does not open, authenticate or match its slot."""
+    if not isinstance(record, dict):
+        return None
+    try:
+        if provider is None:
+            if record.get("v") != 0 or not isinstance(record.get("body"), dict):
+                return None
+            body = record["body"]
+        else:
+            if record.get("v") != 1 or not isinstance(record.get("kid"), str):
+                return None
+            key = provider.by_id(record["kid"])
+            if key is None:
+                return None
+            nonce = _unb64u(record.get("nonce"))
+            if len(nonce) != 12:
+                return None
+            plain = AESGCM(key).decrypt(nonce, _unb64u(record.get("ct")), _aad(namespace, slot, record["kid"]))
+            body = json.loads(plain.decode("utf-8"))
+        if not isinstance(body, dict) or body.get("version") != record.get("version"):
+            return None
+        return body
+    except Exception:  # an invalid tag, bad base64, bad JSON: no entry, never an error
+        return None
+
+
+def _record(provider, namespace, slot, body):
+    if provider is None:
+        return {"v": 0, "version": body["version"], "body": body}
+    return seal(provider, namespace, slot, body)
+
+
+class SealedCache:
+    """Entries kept under hashed slots in a backing store, sealed when there is a key provider.
+
+    store: get(slot) / set(slot, record) / delete(slot), and optionally
+    compare_and_set(slot, expected_version, record) -> bool (expected_version None means "absent").
+    Without compare_and_set, writes fall back to get-check-set under this object's lock, which is
+    atomic within one process only.
+
+    idle_timeout_ms (default 24 h) and absolute_lifetime_ms (default 30 days) are checked at
+    every read; 0 turns that one off. An expired entry is deleted and read as absent.
+    index(entry) -> [(kind, value), ...] names the secondary index slots an entry is listed in.
+    """
+
+    def __init__(self, store, key_provider=None, namespace="iya-token-cache", idle_timeout_ms=None,
+                 absolute_lifetime_ms=None, index=None, clock=None):
+        self.store = store
+        self._provider = key_provider
+        self._namespace = str(namespace)
+        self._idle = (DEFAULT_IDLE_TIMEOUT_MS if idle_timeout_ms is None else _lifetime(idle_timeout_ms, "idleTimeout")) / 1000
+        self._absolute = (DEFAULT_ABSOLUTE_LIFETIME_MS if absolute_lifetime_ms is None
+                          else _lifetime(absolute_lifetime_ms, "absoluteLifetime")) / 1000
+        self._index = index
+        self._clock = clock or time.time
+        self._lock = threading.Lock()
+
+    def __repr__(self):
+        sealed = "sealed" if self._provider is not None else "unencrypted"
+        return f"{type(self).__name__}({sealed}, namespace={self._namespace!r})"
+
+    __str__ = __repr__
+
+    @property
+    def encrypted(self):
+        return self._provider is not None
+
+    def slot(self, key):
+        return slot_key(self._provider, key)
+
+    # -- the backing store, record by record ----------------------------------------------
+
+    def _read_slot(self, slot):
+        """(body, version) or (None, None). A record that does not open is deleted."""
+        record = self.store.get(slot)
+        if record is None:
+            return None, None
+        body = open_record(self._provider, self._namespace, slot, record)
+        if body is None:
+            self._drop_broken(slot, record)
+            return None, None
+        return body, body["version"]
+
+    def _drop_broken(self, slot, record):
+        """A record that does not open is removed, unless something replaced it meanwhile."""
+        version = record.get("version") if isinstance(record, dict) else None
+        if isinstance(version, int) and not isinstance(version, bool):
+            self._cas(slot, version, None)
+        else:
+            self.store.delete(slot)
+
+    def _cas(self, slot, expected, body):
+        """Writes body (None deletes) only if the slot still holds expected. True when written."""
+        record = None if body is None else _record(self._provider, self._namespace, slot, body)
+        cas = getattr(self.store, "compare_and_set", None)
+        if callable(cas):
+            return bool(cas(slot, expected, record))
+        # get-check-set: atomic within this process only (documented for application stores).
+        with self._lock:
+            now = self.store.get(slot)
+            have = now.get("version") if isinstance(now, dict) else None
+            if (now is None) != (expected is None) or have != expected:
+                return False
+            if record is None:
+                self.store.delete(slot)
+            else:
+                self.store.set(slot, record)
+            return True
+
+    # -- entries by key ---------------------------------------------------------------------
+
+    def read(self, key, touch=True):
+        """(entry, version) for a key, or (None, None). Checks the lifetimes and touches."""
+        return self._checked(self.slot(key), touch)
+
+    def _checked(self, slot, touch=True):
+        body, version = self._read_slot(slot)
+        if body is None:
+            return None, None
+        now = self._clock()
+        created = float(body.get("created_at") or 0)
+        used = float(body.get("last_used_at") or created)
+        expires = body.get("expires_at")
+        if ((self._absolute and now - created > self._absolute) or (self._idle and now - used > self._idle)
+                or (expires is not None and float(expires) <= now)):
+            if self._cas(slot, version, None):
+                self._unlist(slot, body.get("entry"))
+            return None, None
+        entry = body.get("entry")
+        if touch and now - used >= TOUCH_INTERVAL_SEC:
+            touched = dict(body, last_used_at=now, version=version + 1)
+            if self._cas(slot, version, touched):
+                version += 1
+        return TokenSet(entry or {}), version
+
+    def get(self, key):
+        return self.read(key)[0]
+
+    def set(self, key, entry, expires_at=None):
+        """Stores or replaces the entry; a replacement starts its lifetimes again.
+
+        expires_at (seconds since the epoch) is a third end the entry cannot outlive.
+        """
+        slot = self.slot(key)
+        for _ in range(_CAS_ATTEMPTS):
+            old, version = self._read_slot(slot)
+            now = self._clock()
+            body = {"version": (version or 0) + 1, "created_at": now, "last_used_at": now, "entry": dict(entry)}
+            if expires_at is not None:
+                body["expires_at"] = float(expires_at)
+            if self._cas(slot, version, body):
+                if old is not None:
+                    self._unlist(slot, old.get("entry"), keep=set(self._names(entry)))
+                self._list(slot, entry)
+                return body["version"]
+        raise RuntimeError("the cache entry kept changing while it was being written")
+
+    def entries_by(self, kind, value):
+        """The live entries listed under one index name. Stale listings are dropped."""
+        out = []
+        for slot in self.slots_for(kind, value):
+            entry, _version = self._checked(slot, touch=False)
+            if entry is None:
+                self._edit_index(index_slot(self._provider, kind, str(value)), remove=slot, name=(kind, str(value)))
+            else:
+                out.append(entry)
+        return out
+
+    def replace(self, key, expected_version, entry):
+        """Compare-and-set: writes entry only if the slot still holds expected_version."""
+        slot = self.slot(key)
+        old, version = self._read_slot(slot)
+        if old is None or version != expected_version:
+            return False
+        body = dict(old, version=version + 1, entry=dict(entry), last_used_at=self._clock())
+        if not self._cas(slot, version, body):
+            return False
+        before = set(self._names(old.get("entry")))
+        after = set(self._names(entry))
+        if before != after:
+            self._unlist(slot, old.get("entry"), keep=after)
+            self._list(slot, entry)
+        return True
+
+    def delete(self, key):
+        self.delete_slot(self.slot(key))
+
+    def delete_slot(self, slot):
+        """Removes whatever the slot holds, and its index listings. Absent is not an error."""
+        for _ in range(_CAS_ATTEMPTS):
+            body, version = self._read_slot(slot)
+            if body is None:
+                return False
+            if self._cas(slot, version, None):
+                self._unlist(slot, body.get("entry"))
+                return True
+        return False
+
+    # -- the secondary index ----------------------------------------------------------------
+
+    def _names(self, entry):
+        if self._index is None or not isinstance(entry, dict):
+            return []
+        return [(kind, str(value)) for kind, value in self._index(entry) if value not in (None, "")]
+
+    def _list(self, slot, entry):
+        for kind, value in self._names(entry):
+            self._edit_index(index_slot(self._provider, kind, value), add=slot)
+
+    def _unlist(self, slot, entry, keep=()):
+        for name in self._names(entry):
+            if name not in keep:
+                self._edit_index(index_slot(self._provider, *name), remove=slot, name=name)
+
+    def _still_named(self, slot, name):
+        """Whether the slot now holds an entry listed under name: a write that raced a removal."""
+        record = self.store.get(slot)
+        body = open_record(self._provider, self._namespace, slot, record) if record is not None else None
+        return body is not None and name in self._names(body.get("entry"))
+
+    def _edit_index(self, islot, add=None, remove=None, name=None):
+        for _ in range(_CAS_ATTEMPTS):
+            body, version = self._read_slot(islot)
+            slots = list(body.get("slots") or []) if body else []
+            if add is not None and add not in slots:
+                slots.append(add)
+            if remove is not None and remove in slots:
+                if name is not None and self._still_named(remove, name):
+                    return
+                slots.remove(remove)
+            # An add always rewrites the record, so a removal that raced it fails its
+            # compare-and-set, looks again, and sees the entry it would have unlisted.
+            if add is None and body is not None and slots == list(body.get("slots") or []):
+                return
+            if not slots:
+                if body is None or self._cas(islot, version, None):
+                    return
+                continue
+            now = self._clock()
+            nxt = {"version": (version or 0) + 1, "created_at": now, "last_used_at": now, "slots": slots}
+            if self._cas(islot, version, nxt):
+                return
+
+    def slots_for(self, kind, value):
+        """The slots listed under one index name (kind is e.g. "sub", "sid", "email")."""
+        if value in (None, ""):
+            return []
+        body, _version = self._read_slot(index_slot(self._provider, kind, str(value)))
+        return list(body.get("slots") or []) if body else []
+
+    def remove_by(self, kind, value):
+        """Deletes every entry listed under one index name. Returns how many were removed."""
+        removed = 0
+        for slot in self.slots_for(kind, value):
+            if self.delete_slot(slot):
+                removed += 1
+            else:
+                self._edit_index(index_slot(self._provider, kind, str(value)), remove=slot, name=(kind, str(value)))
+        return removed
+
+    def __len__(self):
+        """How many entries (not index records) the store holds, when it can list its slots."""
+        lister = getattr(self.store, "slots", None)
+        if callable(lister):
+            return sum(1 for slot in lister() if not slot.startswith("i."))
+        return len(self.store)
+
+
+def _lifetime(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise ValueError(f"{name} must be a number of milliseconds, 0 or more (0 turns it off)")
+    return float(value)
+
+
+class MemoryRecordStore:
+    """A backing store in this process's memory, with compare_and_set. Thread-safe."""
+
+    def __init__(self):
+        self._records = {}
+        self._lock = threading.Lock()
+
+    def get(self, slot):
+        with self._lock:
+            record = self._records.get(slot)
+            return dict(record) if record is not None else None
+
+    def set(self, slot, record):
+        with self._lock:
+            self._records[slot] = dict(record)
+
+    def delete(self, slot):
+        with self._lock:
+            self._records.pop(slot, None)
+
+    def compare_and_set(self, slot, expected_version, record):
+        with self._lock:
+            now = self._records.get(slot)
+            have = None if now is None else now.get("version")
+            if (now is None) != (expected_version is None) or have != expected_version:
+                return False
+            if record is None:
+                self._records.pop(slot, None)
+            else:
+                self._records[slot] = dict(record)
+            return True
+
+    def slots(self):
+        with self._lock:
+            return list(self._records)
+
+    def __len__(self):
+        with self._lock:
+            return len(self._records)
+
+    def __repr__(self):
+        return f"{type(self).__name__}({len(self)} records)"
+
+    __str__ = __repr__
+
+
+def harden_process():
+    """Opt-in: keep this process's memory out of core files. Never called by the library.
+
+    Sets RLIMIT_CORE to 0 and, on Linux, PR_SET_DUMPABLE to 0 (which also keeps other users'
+    debuggers out). Returns what was done, by name. It changes the whole process, so only the
+    application may decide to call it.
+    """
+    done = {"rlimit_core": False, "not_dumpable": False}
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        done["rlimit_core"] = True
+    except Exception as err:  # not POSIX, or not permitted: report it, do not fail
+        _log.debug("harden_process: RLIMIT_CORE not set: %s", type(err).__name__)
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+            libc = ctypes.CDLL(None, use_errno=True)
+            pr_set_dumpable = 4
+            done["not_dumpable"] = libc.prctl(pr_set_dumpable, 0, 0, 0, 0) == 0
+        except Exception as err:
+            _log.debug("harden_process: PR_SET_DUMPABLE not set: %s", type(err).__name__)
+    return done
+

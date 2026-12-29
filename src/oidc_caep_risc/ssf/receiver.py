@@ -11,7 +11,7 @@ from ..backchannel import send
 from ..discovery import well_known_urls
 from ..errors import OidcError
 from ..pep import POLICIES_CHANGED_EVENT, application_of, stream_state, wants_events
-from .events import DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, subject_of
+from .events import DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_TOKEN_REMOVING_EVENTS, EVENT, subject_of
 from .jws import verify_compact_jws
 from .session_index import MemorySessionIndex
 
@@ -34,7 +34,8 @@ class SignalsReceiver:
 
     def __init__(self, transmitter, on_end_sessions, tls=None, headers=None, events_requested=None,
                  end_on=None, session_index=None, description=None, poll_interval_ms=5000, max_events=50, log=None,
-                 relying_party=None, scope="ssf.manage", on_error=None, add_subjects=True):
+                 relying_party=None, scope="ssf.manage", on_error=None, add_subjects=True,
+                 remove_tokens_on=None):
         """relying_party: the RelyingParty whose client-credentials token (scope) authorizes every
         call to the transmitter. A DPoP-bound token goes with a DPoP proof on each call, and the
         sessions an event ends are also removed from that client's session token cache. Without
@@ -45,7 +46,14 @@ class SignalsReceiver:
         sign-in, Remove Subject when the last one tracked for that person ends; and, when the
         relying party's PEP wants events, the application ({format: opaque, id}) at start, never
         removed. A relying party whose configuration says ssf.addSubjects: false turns it off
-        too. As Rust's ReceiverOptions.add_subjects."""
+        too. As Rust's ReceiverOptions.add_subjects.
+
+        remove_tokens_on (default DEFAULT_TOKEN_REMOVING_EVENTS): with relying_party, the event
+        types that remove the subject's entries from rp.sessions through its store, whichever
+        process signed them in: CAEP session-revoked (that provider session when the subject
+        names one, else every session of the person), credential-change, token-claims-change;
+        RISC sessions-revoked, account-disabled, account-purged, credential-compromise,
+        identifier-changed. The count is the event's "tokens_removed"."""
         if not callable(on_end_sessions):
             raise OidcError("config", "onEndSessions is required")
         if not re.match(r"https?://", transmitter or ""):
@@ -63,6 +71,7 @@ class SignalsReceiver:
         if _wants(relying_party) and POLICIES_CHANGED_EVENT not in self._events_requested:
             self._events_requested.append(POLICIES_CHANGED_EVENT)
         self._end_on = list(end_on or DEFAULT_ENDING_EVENTS)
+        self._remove_on = list(DEFAULT_TOKEN_REMOVING_EVENTS if remove_tokens_on is None else remove_tokens_on)
         self._description = description
         self._poll_interval_ms = poll_interval_ms
         self._max_events = max_events
@@ -416,11 +425,28 @@ class SignalsReceiver:
                                     self._note(f"ssf: Remove Subject failed: {err}")
                         if self._rp is not None:
                             self._rp.forget_session(local_id)
+            if self._rp is not None and event_type in self._remove_on:
+                event["tokens_removed"] = self._remove_tokens(event_type, subject)
             for handler in list(self._handlers.get(event_type, [])) + list(self._handlers.get("*", [])):
                 try:
                     handler(event)
                 except Exception as err:
                     self._log.error(f"ssf: a handler for {event_type} threw (SET {jti} is still acknowledged): {err}")
+
+    def _remove_tokens(self, event_type, subject):
+        """Removes the subject's entries from the relying party's cache, through its store."""
+        cache = getattr(self._rp, "sessions", None)
+        revoke = getattr(cache, "revoke", None)
+        if not callable(revoke):
+            return 0
+        try:
+            return revoke(
+                person=subject.get("person"), email=subject.get("email"), idp_session=subject.get("idpSession"),
+                session_only=event_type == EVENT["sessionRevoked"] and bool(subject.get("idpSession")),
+            )
+        except Exception as err:
+            self._log.error(f"ssf: removing cached tokens for {event_type} failed: {type(err).__name__}")
+            return 0
 
     def _sessions_for(self, event_type, subject):
         if event_type in (EVENT["verification"], EVENT["streamUpdated"]):

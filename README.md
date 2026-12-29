@@ -40,6 +40,8 @@ The JSON keys are the same in all seven `oidc-caep-risc` libraries. The same def
 | `requireIdTokenTypAndAtHash` | `true` | The ID token header must carry `typ` `JWT` or `application/jwt` (case-insensitive), and when the token response carries an access token the ID token must carry a matching `at_hash`. `false` checks both only when present. |
 | `clockToleranceSec` | `30` | Skew allowed on `exp`, `nbf` and `iat`. An `iat` more than this in the future is refused. |
 | `maxIdTokenAgeSec` | `600` | The oldest `iat` accepted. |
+| `idleTimeout` | `86400000` (24 h) | Milliseconds a session token cache entry may go unused before it is deleted at the next read. `0` turns it off. See [The session token cache](docs/token-cache.md). |
+| `absoluteLifetime` | `2592000000` (30 days) | Milliseconds after which a session token cache entry is deleted at the next read, however recently it was used. `0` turns it off. |
 
 `redirectUri`, `postLogoutRedirectUri`, and a per-request `authorize(redirect_uri=...)` must be `https`, or `http` on a loopback host (`localhost`, `127.0.0.1`, `[::1]`). `allowInsecure` does not relax that rule; it only lets the provider's own endpoints use `http`.
 
@@ -62,7 +64,7 @@ token = rp.access_token_for(sid)                       # {"access_token", "token
 rp.forget_session(sid)                                 # sign-out
 ```
 
-`access_token_for` returns the cached access token while it has more than 30 seconds left; otherwise it refreshes with the refresh token (with a DPoP proof when DPoP is in use) and updates the cache. A failed refresh, or an expired token with no refresh token, removes the entry and raises `OidcError`. The default store is `MemorySessionTokenStore`. Pass `session_store=` to `create` or `from_file` with a `SessionTokenStore` (`get`, `set`, `delete`; JSON-serializable entries) to share entries across processes. The entries hold tokens; a shared store must keep them confidential.
+`access_token_for` returns the cached access token while it has more than 30 seconds left; otherwise it refreshes with the refresh token (with a DPoP proof when DPoP is in use) and updates the cache. A failed refresh, or an expired token with no refresh token, removes the entry and raises `OidcError`. The default store is `MemorySessionTokenStore`, sealed with AES-256-GCM under a random key made when the client is built. Pass `session_store=` to `create` or `from_file` with a `SessionTokenStore` (`get`, `set`, `delete`, optionally `compare_and_set`) to share entries across processes, and `cache_key_provider=` to seal them there. Slot keys are HMACs of the session id, entries expire after `idleTimeout` (24 h) unused or `absoluteLifetime` (30 days), a refresh is single-flight and written back by compare-and-set, and Shared Signals events remove a person's entries through the store. [The session token cache](docs/token-cache.md) lists every option and default.
 
 ## Signature and encryption algorithms
 
@@ -90,7 +92,7 @@ The demo protects `GET /attribute-protected` and `/orders/<id>` (any other metho
 ## Thread safety
 
 - **One `RelyingParty` is shared by every request thread.** `authorize`, `complete`, `refresh`, `client_credentials`, `remember_session`, `forget_session`, `session`, `access_token_for`, `userinfo`, `decide` and `decide_session` may be called from any number of threads at once. A code is accepted once even when several threads present it together. `client_credentials` and the provider's JWKS are fetched once for concurrent callers (single-flight).
-- **A sign-out wins over a refresh.** `access_token_for` refreshes under the session's lock, and `forget_session` takes the same lock, so a session removed by a sign-out or a CAEP session-revoked event is never written back by a refresh that was in flight.
+- **A sign-out wins over a refresh.** `access_token_for` refreshes under the session's lock and writes back by compare-and-set against the entry it read, so a session removed by a sign-out or a Shared Signals event, in this process or another one sharing the store, is never written back by a refresh that was in flight.
 - **One `SignalsReceiver` is shared too.** `track` and `untrack` may be called from request threads while the poll thread ends sessions; a track and an untrack of the same person are applied in one order, so the transmitter's subscription matches who is signed in.
 - **A replacement store must be thread-safe.** A custom `SessionTokenStore` or session index is called from request threads and the poll thread at once, and must make each of its methods atomic, as `MemorySessionTokenStore` and `MemorySessionIndex` do.
 - **A `login` dict belongs to its caller.** The stores keep copies.
@@ -158,7 +160,7 @@ A certificate iya-sts issues chains to its Service Root, which the product trust
 
 | Path | What it is |
 |---|---|
-| `src/oidc_caep_risc` | The library. `relying_party.py`, `pep.py`, `client_auth.py`, `id_token.py`, `pkce.py`, `discovery.py`, `config.py`, `dpop.py`, `session_cache.py`, `ssf/`. |
+| `src/oidc_caep_risc` | The library. `relying_party.py`, `pep.py`, `client_auth.py`, `id_token.py`, `pkce.py`, `discovery.py`, `config.py`, `dpop.py`, `session_cache.py`, `token_cache.py`, `ssf/`. |
 | `docs/remote-pep.md` | The embedded PEP: modes, configuration, decisions, events, credentials. |
 | `tests` | pytest. `test_pep.py` and `test_demo_pages.py` wire the PEP without the engine. `test_authzen.py` decides `tests/authzen_cases.json` when `iya_pep.Pep` is installed. |
 | `demo` | `demo/app.py`, a stdlib `http.server` application. Config is `demo/oidc.json`. |

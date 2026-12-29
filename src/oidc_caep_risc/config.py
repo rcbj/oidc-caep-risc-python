@@ -8,6 +8,7 @@ import os
 from .discovery import DEFAULT_SCOPES, issuer_from_metadata_url, validate_provider_metadata
 from .errors import OidcError
 from .signer import SIGNING_ALGS
+from .token_cache import DEFAULT_ABSOLUTE_LIFETIME_MS, DEFAULT_IDLE_TIMEOUT_MS
 
 AUTH_METHODS = ("client_secret_basic", "client_secret_post", "private_key_jwt")
 
@@ -23,6 +24,13 @@ class ResolvedConfig(dict):
             return self[name]
         except KeyError as err:
             raise AttributeError(name) from err
+
+    def __repr__(self):
+        """The configuration with the client secret and every private key replaced."""
+        from .token_cache import redact
+        return f"ResolvedConfig({redact(dict(self))!r})"
+
+    __str__ = __repr__
 
 
 def _as_object(raw):
@@ -144,6 +152,15 @@ def _acr_values(value):
     return joined or None
 
 
+def _lifetime_ms(doc, name, default):
+    value = doc.get(name)
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise OidcError("config", f"{name} must be a number of milliseconds, 0 or more (0 turns it off)")
+    return value
+
+
 def apply_defaults(doc):
     """The defaults and rules every client gets, whether it was read from a file or built directly.
 
@@ -156,6 +173,9 @@ def apply_defaults(doc):
     out["dpop"] = _mode(doc, "dpop")
     out["clockToleranceSec"] = _number(doc, "clockToleranceSec", 30)
     out["maxIdTokenAgeSec"] = _number(doc, "maxIdTokenAgeSec", 600)
+    # The session token cache's lifetimes, in milliseconds, checked at every read; 0 turns one off.
+    out["idleTimeout"] = _lifetime_ms(doc, "idleTimeout", DEFAULT_IDLE_TIMEOUT_MS)
+    out["absoluteLifetime"] = _lifetime_ms(doc, "absoluteLifetime", DEFAULT_ABSOLUTE_LIFETIME_MS)
     algs = doc.get("idTokenSigningAlgs")
     if algs is None:
         algs = ["RS256"]
@@ -330,7 +350,7 @@ def resolve_config(raw, base_dir):
     if doc.get("idTokenSignedResponseAlg"):
         out["idTokenSignedResponseAlg"] = doc["idTokenSignedResponseAlg"]
     for name in ("par", "dpop", "clockToleranceSec", "maxIdTokenAgeSec", "idTokenSigningAlgs",
-                 "requireIdTokenTypAndAtHash", "acrValues"):
+                 "requireIdTokenTypAndAtHash", "acrValues", "idleTimeout", "absoluteLifetime"):
         if doc.get(name) is not None:
             out[name] = doc[name]
     if dpop_key_pem:
