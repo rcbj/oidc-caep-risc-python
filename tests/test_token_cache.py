@@ -692,3 +692,118 @@ def test_an_entry_is_listed_before_it_is_written():
 
     SessionTokenCache(_Watching()).set("s", _login())
     assert seen and all(seen)
+
+
+@pytest.mark.parametrize("event", ["accountDisabled", "credentialCompromise", "sessionsRevoked", "accountPurged"])
+def test_an_account_wide_event_naming_one_session_removes_every_entry_of_the_user(signals, event):
+    stub, rp_b = signals["stub"], signals["b"]
+    _seed(rp_b)
+    _deliver(stub, EVENT[event], {"format": "complex", "user": _alice(stub), "session": {"format": "opaque", "id": "IDP-A1"}})
+    signals["receiver"].poll_once()
+    assert _left(rp_b) == {"bob-1"}
+
+
+def test_a_failed_token_removal_leaves_the_set_unacknowledged_and_it_is_tried_again(signals):
+    stub, rp_a, rp_b = signals["stub"], signals["a"], signals["b"]
+    _seed(rp_b)
+    real = rp_a.sessions.revoke
+    calls = []
+
+    def flaky(**kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ConnectionError("the key service is down")
+        return real(**kwargs)
+
+    rp_a.sessions.revoke = flaky
+    jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub))
+    signals["receiver"].poll_once()
+    assert jti not in stub["acked"] and jti not in stub["errs"], "neither acknowledged nor reported"
+    assert _left(rp_b) == {"alice-1", "alice-2", "bob-1"}
+    signals["receiver"].poll_once()  # delivered again, and removed this time
+    assert _left(rp_b) == {"bob-1"}
+    signals["receiver"].poll_once()
+    assert jti in stub["acked"]
+
+
+def test_a_token_removal_that_keeps_failing_is_given_up_after_a_bound(signals):
+    from oidc_caep_risc.ssf.receiver import TOKEN_REMOVAL_ATTEMPTS
+
+    stub, rp_a = signals["stub"], signals["a"]
+
+    def down(**_kwargs):
+        raise ConnectionError("the store is down")
+
+    rp_a.sessions.revoke = down
+    jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub))
+    for _ in range(TOKEN_REMOVAL_ATTEMPTS + 1):
+        signals["receiver"].poll_once()
+    assert jti in stub["acked"]
+
+
+def test_invalid_grant_removes_the_entry_only_while_it_holds_the_version_read():
+    rp = _rp()
+    rp.remember_session("s", _login())
+    _entry, version = rp.sessions.read("s", touch=False)
+    rp.remember_session("s", _login(token="AT-other-process"))  # written after that read
+    rp._forget_held("s", version)
+    assert rp.session("s")["access_token"] == "AT-other-process"
+    _entry, version = rp.sessions.read("s", touch=False)
+    rp._forget_held("s", version)
+    assert rp.session("s") is None
+
+
+def test_token_sets_and_transactions_pickle_as_plain_dicts():
+    import pickle
+
+    for value in (TokenSet(access_token="AT-1"), _rp().authorize()):
+        loaded = pickle.loads(pickle.dumps(value))
+        assert type(loaded) is dict and loaded == dict(value)
+        assert b"TokenSet" not in pickle.dumps(value) and b"AuthorizationTransaction" not in pickle.dumps(value)
+
+
+def test_an_index_under_an_unknown_key_is_never_overwritten_or_read_as_empty():
+    store = _CasStore()
+    old = SessionTokenCache(store, cache_key_provider=_static())
+    old.set("s-a", _login())
+    new_only = SessionTokenCache(store, cache_key_provider=StaticCacheKeyProvider({"k2": KEY_2}, "k2", INDEX))
+    with pytest.raises(token_cache.KeyUnavailableError):
+        new_only.set("s-b", _login())
+    with pytest.raises(token_cache.KeyUnavailableError):
+        new_only.revoke(person="alice")
+    assert old.slots_for("sub", "alice") == [old.slot("s-a")], "the other process's listing is intact"
+    rolling = SessionTokenCache(store, cache_key_provider=StaticCacheKeyProvider({"k1": KEY_1, "k2": KEY_2}, "k2", INDEX))
+    rolling.set("s-b", _login())
+    assert rolling.revoke(person="alice") == 2
+
+
+def test_replace_lists_the_new_names_before_it_writes():
+    cache = SessionTokenCache(_CasStore(), cache_key_provider=_static())
+    cache.set("s", _login("alice"))
+    _entry, version = cache.read("s", touch=False)
+
+    def fail(*_args, **_kwargs):
+        raise ConnectionError("the store went away after the write")
+
+    cache._unlist = fail
+    with pytest.raises(ConnectionError):
+        cache.replace("s", version, _login("bob"))
+    assert cache.slots_for("sub", "bob") == [cache.slot("s")]
+
+
+def test_versions_stay_below_two_to_the_fifty_two_and_base64url_is_canonical():
+    cache = SessionTokenCache(_CasStore(), cache_key_provider=_static())
+    cache.set("s", _login())
+    assert 0 < cache.read("s", touch=False)[1] < 2 ** 52
+    for stray in ("AB", "AAB"):
+        with pytest.raises(ValueError):
+            token_cache._unb64u(stray)
+
+
+def test_a_write_that_keeps_losing_gives_up_after_a_small_bound():
+    class _Losing(_CasStore):
+        def compare_and_set(self, slot, expected_version, record):
+            return False
+
+    with pytest.raises(token_cache.CacheContentionError):
+        SessionTokenCache(_Losing(), cache_key_provider=_static()).set("s", _login())

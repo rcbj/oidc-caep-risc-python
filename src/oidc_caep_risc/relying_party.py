@@ -368,8 +368,12 @@ class RelyingParty:
         with self._session_lock(session_id):
             self._forget_held(session_id)
 
-    def _forget_held(self, session_id):
-        self.sessions.delete(session_id)
+    def _forget_held(self, session_id, version=None):
+        """Removes the session's tokens; with version, only while the entry still holds it."""
+        if version is None:
+            self.sessions.delete(session_id)
+        else:
+            self.sessions.delete_version(session_id, version)
         with self._session_locks_guard:
             self._session_locks.pop(session_id, None)
 
@@ -398,16 +402,18 @@ class RelyingParty:
                 return _token_view(login)
             sent = login.get("refresh_token")
             if not sent:
-                self._forget_held(session_id)
+                self._forget_held(session_id, version)
                 raise OidcError("protocol", "the session's access token has expired and there is no refresh token")
             try:
                 refreshed = self.refresh(sent, previous=login)
             except OidcError as err:
                 if err.oauth_error == "invalid_grant":
-                    current, _ = self.sessions.read(session_id)
+                    current, version = self.sessions.read(session_id)
                     if current and current.get("refresh_token") != sent and _fresh(current):
                         return _token_view(current)
-                self._forget_held(session_id)
+                # By compare-and-set on the version just read: a rotation another process
+                # writes after that read is kept, not removed with the failed one.
+                self._forget_held(session_id, version)
                 raise OidcError(
                     "protocol",
                     "the session's tokens could not be refreshed, and the session was removed: " + _safe(err, sent),
@@ -667,6 +673,10 @@ class AuthorizationTransaction(TokenSet):
         return f"AuthorizationTransaction({shown!r})"
 
     __str__ = __repr__
+
+    def __reduce__(self):
+        # Pickled as a plain dict, so a node running an older release loads it.
+        return (dict, (dict(self),))
 
 
 def _login_from(tokens, claims):

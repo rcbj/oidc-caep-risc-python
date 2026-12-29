@@ -19,8 +19,9 @@ under a key id the provider does not know (yet, or any longer) is a miss and is 
 rolling key rotation across processes loses nothing; an error raised by the key provider
 itself is raised to the caller and deletes nothing.
 
-Versions are unforgeable across re-creation: an entry starts at a random 63-bit generation,
-and each write adds one, so a compare-and-set holding the version of an entry that was
+Versions are unforgeable across re-creation: an entry starts at a random generation (an
+integer below 2**52, so it stays exact through JSON doubles, BSON and a signed BIGINT), and
+each write adds one, so a compare-and-set holding the version of an entry that was
 deleted and created again under the same key fails.
 
 The slot is base64url(HMAC-SHA-256(index_key, id)), or base64url(SHA-256(id)) with no key
@@ -35,6 +36,7 @@ crash from writing them to a core file.
 
 import base64
 import hashlib
+import heapq
 import hmac
 import json
 import logging
@@ -54,8 +56,9 @@ DEFAULT_IDLE_TIMEOUT_MS = 24 * 60 * 60 * 1000
 DEFAULT_ABSOLUTE_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000
 TOUCH_INTERVAL_SEC = 60
 # A compare-and-set fails only when another writer succeeded, so these loops always progress;
-# the bound is for a store whose compare_and_set never succeeds.
-_CAS_ATTEMPTS = 10_000
+# the bound is for a store under heavy contention or whose compare_and_set never succeeds:
+# each attempt is a round trip to the store, so after this many the write is given up loudly.
+_CAS_ATTEMPTS = 64
 REDACTED = "<redacted>"
 SECRET_FIELDS = frozenset((
     "access_token", "refresh_token", "id_token", "client_secret", "clientSecret",
@@ -79,9 +82,24 @@ def warn_once(logger, what, message):
     return True
 
 
+class KeyUnavailableError(RuntimeError):
+    """An index record is sealed under a key id this process's provider does not know.
+
+    Raised rather than read as empty, so a revocation never silently removes nothing and a
+    write never overwrites a listing another process made (a rolling key rotation). Give the
+    provider every key still in use, then retry.
+    """
+
+
+class CacheContentionError(RuntimeError):
+    """A write lost its compare-and-set _CAS_ATTEMPTS times in a row."""
+
+
 def _generation():
-    """The version a new entry starts at: random, so a re-created entry never repeats one."""
-    return secrets.randbits(63) or 1
+    """The version a new entry starts at: random, so a re-created entry never repeats one.
+
+    Below 2**52, so it and the writes after it stay exact as JSON doubles, BSON and BIGINT."""
+    return secrets.randbits(52) or 1
 
 
 _store_locks = weakref.WeakKeyDictionary()
@@ -99,7 +117,18 @@ def _store_lock(store):
                 _store_locks[store] = lock
             return lock
         except TypeError:  # not weakly referenceable, or not hashable: key it by identity
-            return _store_locks_by_id.setdefault(id(store), threading.Lock())
+            key = id(store)
+            lock = _store_locks_by_id.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                _store_locks_by_id[key] = lock
+                try:
+                    # Dropped with the store, so the map does not grow and a later object that
+                    # reuses the id gets a lock of its own.
+                    weakref.finalize(store, _store_locks_by_id.pop, key, None)
+                except TypeError:  # not weakly referenceable at all: one lock per id, kept
+                    pass
+            return lock
 
 
 def _b64u(data):
@@ -107,10 +136,14 @@ def _b64u(data):
 
 
 def _unb64u(value):
-    """Strict base64url: the URL-safe alphabet only, no padding, no length that cannot decode."""
+    """Strict base64url: the URL-safe alphabet only, no padding, no length that cannot decode,
+    and the one encoding of its bytes (no stray bits in the last character)."""
     if not isinstance(value, str) or not _B64U.match(value) or len(value) % 4 == 1:
         raise ValueError("not base64url")
-    return base64.urlsafe_b64decode(value + "=" * ((4 - len(value) % 4) % 4))
+    data = base64.urlsafe_b64decode(value + "=" * ((4 - len(value) % 4) % 4))
+    if _b64u(data) != value:
+        raise ValueError("not canonical base64url")
+    return data
 
 
 def _key_bytes(value, what):
@@ -147,6 +180,10 @@ class TokenSet(dict):
         return f"TokenSet({redact(dict(self))!r})"
 
     __str__ = __repr__
+
+    def __reduce__(self):
+        # Pickled as a plain dict, so a node running an older release (no TokenSet) loads it.
+        return (dict, (dict(self),))
 
 
 class CacheKeyProvider:
@@ -385,6 +422,14 @@ class SealedCache:
             return None, None
         return body, body["version"]
 
+    def _read_index(self, islot):
+        """(body, version) of an index record, or (None, None). A record under an unknown key id
+        raises KeyUnavailableError: it is never read as empty, and never overwritten."""
+        record = self.store.get(islot)
+        if record is not None and _open(self._provider, self._namespace, islot, record)[0] == MISS:
+            raise KeyUnavailableError("an index record is sealed under a key this process does not hold")
+        return self._read_slot(islot)
+
     def _drop_broken(self, slot, record):
         """A record that does not open is removed, unless something replaced it meanwhile."""
         version = record.get("version") if isinstance(record, dict) else None
@@ -458,11 +503,26 @@ class SealedCache:
             if expires_at is not None:
                 body["expires_at"] = float(expires_at)
             if self._cas(slot, version, body):
+                self._note_expiry(slot, body)
                 if old is not None:
                     self._unlist(slot, old.get("entry"), keep=set(self._names(entry)))
                 self._list(slot, entry)
                 return body["version"]
-        raise RuntimeError("the cache entry kept changing while it was being written")
+        raise CacheContentionError("the cache entry kept changing while it was being written")
+
+    def _note_expiry(self, slot, body):
+        """Tells a store that orders entries by end (the memory store) when this one ends."""
+        noter = getattr(self.store, "note_expiry", None)
+        if not callable(noter):
+            return
+        ends = [float(body["expires_at"])] if body.get("expires_at") is not None else []
+        if self._absolute:
+            ends.append(float(body["created_at"]) + self._absolute)
+        noter(slot, min(ends) if ends else None)
+
+    def now(self):
+        """This cache's clock, in seconds since the epoch."""
+        return self._clock()
 
     def entries_by(self, kind, value):
         """The live entries listed under one index name. Stale listings are dropped."""
@@ -482,10 +542,14 @@ class SealedCache:
         if old is None or version != expected_version:
             return False
         body = dict(old, version=version + 1, entry=dict(entry), last_used_at=self._clock())
-        if not self._cas(slot, version, body):
-            return False
         before = set(self._names(old.get("entry")))
         after = set(self._names(entry))
+        if before != after:
+            # As in set(): the new names are listed before the write, so a failure after it
+            # never leaves the entry unlisted, and the names it lost are unlisted after it.
+            self._list(slot, entry)
+        if not self._cas(slot, version, body):
+            return False
         if before != after:
             self._unlist(slot, old.get("entry"), keep=after)
             self._list(slot, entry)
@@ -493,6 +557,18 @@ class SealedCache:
 
     def delete(self, key):
         self.delete_slot(self.slot(key))
+
+    def delete_version(self, key, expected_version):
+        """Deletes the entry only while it still holds expected_version (compare-and-set), so a
+        newer write by another process survives. True when it was deleted."""
+        slot = self.slot(key)
+        body, version = self._read_slot(slot)
+        if body is None or version != expected_version:
+            return False
+        if not self._cas(slot, version, None):
+            return False
+        self._unlist(slot, body.get("entry"))
+        return True
 
     def delete_slot(self, slot):
         """Removes whatever the slot holds, and its index listings. Absent is not an error."""
@@ -537,7 +613,7 @@ class SealedCache:
 
     def _edit_index(self, islot, add=None, remove=None, name=None):
         for _ in range(_CAS_ATTEMPTS):
-            body, version = self._read_slot(islot)
+            body, version = self._read_index(islot)
             slots = list(body.get("slots") or []) if body else []
             if add is not None and add not in slots:
                 slots.append(add)
@@ -558,13 +634,13 @@ class SealedCache:
                    "last_used_at": now, "slots": slots}
             if self._cas(islot, version, nxt):
                 return
-        raise RuntimeError("the cache index kept changing while it was being written")
+        raise CacheContentionError("the cache index kept changing while it was being written")
 
     def slots_for(self, kind, value):
         """The slots listed under one index name (kind is e.g. "sub", "sid", "email")."""
         if value in (None, ""):
             return []
-        body, _version = self._read_slot(index_slot(self._provider, kind, str(value)))
+        body, _version = self._read_index(index_slot(self._provider, kind, str(value)))
         return list(body.get("slots") or []) if body else []
 
     def remove_by(self, kind, value):
@@ -600,12 +676,15 @@ class MemoryRecordStore:
     It carries the random key provider for the entries sealed in it (key_provider()), so every
     cache built over the same store object opens the same entries. It also keeps the order its
     entry slots were created in (slots only: hashes, no identifier, nothing decrypted), so the
-    oldest entry is found in constant time (oldest_entry()).
+    oldest entry is found in constant time (oldest_entry()), and, from note_expiry(), the time
+    each entry ends, so an ended one is found in logarithmic time (expired_entry()).
     """
 
     def __init__(self):
         self._records = {}
         self._order = OrderedDict()
+        self._ends = {}
+        self._heap = []
         self._lock = threading.Lock()
         self._provider = None
 
@@ -620,6 +699,7 @@ class MemoryRecordStore:
         if record is None:
             self._records.pop(slot, None)
             self._order.pop(slot, None)
+            self._ends.pop(slot, None)
             return
         if not slot.startswith("i.") and slot not in self._order:
             self._order[slot] = None
@@ -660,6 +740,32 @@ class MemoryRecordStore:
         """The slot of the oldest entry still held (not an index record), or None."""
         with self._lock:
             return next(iter(self._order), None)
+
+    def note_expiry(self, slot, when):
+        """Records when the entry in slot ends (seconds since the epoch; None: no end): a time,
+        no identifier."""
+        with self._lock:
+            if slot not in self._order:
+                return
+            if when is None:
+                self._ends.pop(slot, None)
+                return
+            self._ends[slot] = float(when)
+            heapq.heappush(self._heap, (float(when), slot))
+            if len(self._heap) > 2 * len(self._ends) + 64:  # drop what replaced entries left
+                self._heap = [(end, held) for held, end in self._ends.items()]
+                heapq.heapify(self._heap)
+
+    def expired_entry(self, now):
+        """The slot of an entry whose noted end is at or before now, or None."""
+        with self._lock:
+            while self._heap:
+                when, slot = self._heap[0]
+                if self._ends.get(slot) != when:
+                    heapq.heappop(self._heap)  # deleted or replaced since
+                    continue
+                return slot if when <= now else None
+            return None
 
     def __len__(self):
         with self._lock:

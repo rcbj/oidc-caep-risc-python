@@ -98,6 +98,17 @@ A person is matched by `sub` (an `iss_sub` subject from the transmitter's issuer
 
 The receiver's own `MemorySessionIndex` stays in this process's memory and keeps the identifiers it must send in Add Subject and Remove Subject, and the application's own session ids it hands to `on_end_sessions`; it is never written to a store.
 
+
+## Rolling key rotation, contention, and upgrades
+
+- **An index record under a key this process does not hold** raises `KeyUnavailableError` (from `oidc_caep_risc.token_cache`): a look-up by person, email or provider session is never read as "nobody", and a write never overwrites a listing another process made. During a key rotation give every process every key still in use (the old ones by `kid`, the new one current) before any process writes with the new key.
+- **A write that keeps losing its compare-and-set** gives up after a small bound and raises `CacheContentionError`, rather than making thousands of round trips to the store.
+- **Versions** are integers below 2^52, so they stay exact in JSON, BSON and a signed 64-bit column.
+- **An entry's listings** are written before the entry and again after it, on a new entry and on a replacement alike, so a failure part-way never leaves an entry that a revocation cannot find.
+- **A failed token removal** (a key service or store that is down) leaves the Security Event Token unacknowledged, so the transmitter delivers it again; after `TOKEN_REMOVAL_ATTEMPTS` (5) polls it is logged and acknowledged. After `invalid_grant`, the entry is removed by compare-and-set on the version just read, so a rotation another process wrote meanwhile is kept.
+- **`TokenSet` and `AuthorizationTransaction` pickle as plain dicts**, so a node on an older release loads them during a rolling deploy.
+- **An account-wide event naming one session** (a complex subject with `user` and `session`) ends every session of the user; only CAEP `session-revoked` is narrowed to the session it names.
+
 ## Redaction
 
 A sign-in, an access-token view and a client-credentials token are `TokenSet`s, and `authorize()` returns an `AuthorizationTransaction` (a `TokenSet` whose `repr` also hides the query of `url`, which carries `state` and `nonce`), whose `state`, `nonce` and `code_verifier` are hidden: ordinary dictionaries (`json.dumps`, `["access_token"]`) whose `repr` and `str` replace every token with `<redacted>`. The resolved configuration's `repr` hides the client secret and every private key; key providers, the cache and the memory store print no key and no entry. No log line or error message of the library carries a token, a client secret or a key; a refresh failure's message has the refresh token taken out.

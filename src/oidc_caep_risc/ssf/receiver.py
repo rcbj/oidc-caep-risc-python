@@ -16,6 +16,14 @@ from .jws import verify_compact_jws
 from .session_index import MemorySessionIndex
 
 _POLL_METHOD = "urn:ietf:rfc:8936"
+# How many polls a SET whose cached tokens could not be removed (a key service or a store that
+# is down) is left unacknowledged, so the transmitter delivers it again, before it is given up.
+TOKEN_REMOVAL_ATTEMPTS = 5
+_REMOVALS_REMEMBERED = 1000
+
+
+class _TokenRemovalPending(Exception):
+    """Removing a SET's cached tokens failed; the SET is neither acknowledged nor reported."""
 
 
 class _Logger:
@@ -84,6 +92,7 @@ class SignalsReceiver:
         self._running = False
         self._ack = []
         self._errs = {}
+        self._removal_attempts = {}  # jti -> failed token removals so far; the poll thread only
         self._handlers = {}
         self._on_error = on_error
         self._added = set()
@@ -359,6 +368,9 @@ class SignalsReceiver:
                 self._handle(jti, token)
                 self._ack.append(jti)
                 self._count(add_sets_accepted=1)
+            except _TokenRemovalPending as err:
+                # Neither acknowledged nor reported: the transmitter delivers it again.
+                self._log.warn(f"ssf: SET {jti} is left unacknowledged, to be delivered again: {err}")
             except Exception as err:
                 self._count(add_sets_refused=1)
                 description = str(err)
@@ -426,40 +438,60 @@ class SignalsReceiver:
                         if self._rp is not None:
                             self._rp.forget_session(local_id)
             if self._rp is not None and event_type in self._remove_on:
-                event["tokens_removed"] = self._remove_tokens(event_type, subject)
+                event["tokens_removed"] = self._remove_tokens(event_type, subject, jti)
             for handler in list(self._handlers.get(event_type, [])) + list(self._handlers.get("*", [])):
                 try:
                     handler(event)
                 except Exception as err:
                     self._log.error(f"ssf: a handler for {event_type} threw (SET {jti} is still acknowledged): {err}")
 
-    def _remove_tokens(self, event_type, subject):
-        """Removes the subject's entries from the relying party's cache, through its store."""
+    def _remove_tokens(self, event_type, subject, jti=None):
+        """Removes the subject's entries from the relying party's cache, through its store.
+
+        A failure leaves the SET unacknowledged (_TokenRemovalPending), so it is delivered and
+        tried again, up to TOKEN_REMOVAL_ATTEMPTS polls; after that it is logged and given up.
+        """
         cache = getattr(self._rp, "sessions", None)
         revoke = getattr(cache, "revoke", None)
         if not callable(revoke):
             return 0
         try:
-            return revoke(
+            removed = revoke(
                 person=subject.get("person"), email=subject.get("email"), idp_session=subject.get("idpSession"),
                 session_only=event_type == EVENT["sessionRevoked"] and bool(subject.get("idpSession")),
             )
         except Exception as err:
-            self._log.error(f"ssf: removing cached tokens for {event_type} failed: {type(err).__name__}")
+            attempts = self._removal_attempts.pop(jti, 0) + 1
+            if jti is not None and attempts < TOKEN_REMOVAL_ATTEMPTS:
+                while len(self._removal_attempts) >= _REMOVALS_REMEMBERED:
+                    self._removal_attempts.pop(next(iter(self._removal_attempts)))
+                self._removal_attempts[jti] = attempts
+                raise _TokenRemovalPending(
+                    f"removing cached tokens for {event_type} failed ({type(err).__name__}), attempt {attempts}"
+                ) from err
+            self._log.error(
+                f"ssf: removing cached tokens for {event_type} failed {attempts} time(s) ({type(err).__name__}); giving up"
+            )
             return 0
+        self._removal_attempts.pop(jti, None)
+        return removed
 
     def _sessions_for(self, event_type, subject):
         if event_type in (EVENT["verification"], EVENT["streamUpdated"]):
             return []
-        if subject.get("idpSession"):
-            found = self._index.by_idp_session(subject["idpSession"])
-            if found or event_type == EVENT["sessionRevoked"]:
-                return found
+        # Only CAEP session-revoked is narrowed to the session a complex subject names; an
+        # account-wide event (account-disabled, credential-compromise, ...) ends every session of
+        # the user, and of the named session too.
+        if event_type == EVENT["sessionRevoked"] and subject.get("idpSession"):
+            return self._index.by_idp_session(subject["idpSession"])
+        found = []
         if subject.get("person"):
-            return self._index.by_person(subject["person"])
-        if subject.get("email"):
-            return self._index.by_email(subject["email"])
-        return []
+            found = list(self._index.by_person(subject["person"]))
+        elif subject.get("email"):
+            found = list(self._index.by_email(subject["email"]))
+        if subject.get("idpSession"):
+            found += [one for one in self._index.by_idp_session(subject["idpSession"]) if one not in found]
+        return found
 
     def verify(self, state=None):
         """Asks the transmitter for a verification event."""
