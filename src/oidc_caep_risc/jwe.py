@@ -3,6 +3,12 @@
 
 """Compact JWE decryption (RFC 7516) for what an authorization server encrypts to this client.
 
+Providers (``jose.JWE_PROVIDERS``): RSA-OAEP-256 and ECDH-ES(+KW), and every ``enc``, are
+joserfc's; ML-KEM and HPKE are this module's own (``iya``), dispatched on ``alg`` before joserfc
+is called, with the content of an ML-KEM or HPKE-n-KE JWE still decrypted by joserfc's ``enc``
+model. The checks below (allowed alg and enc, CBC, zip, crit, the key's type and use, RSA of
+2048 bits or more, the one error) are made here, before either provider runs.
+
 Key management (``alg``):
 
 * RSA-OAEP-256 (RFC 7518 4.3, SHA-256 and MGF1-SHA-256).
@@ -36,13 +42,12 @@ import json
 import os
 import re
 
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, x448, x25519
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa, x448, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
-from cryptography.hazmat.primitives.kdf.concatkdf import ConcatKDFHash
 from cryptography.hazmat.primitives.keywrap import aes_key_unwrap
 
+from . import jose
 from .pqkem import HYBRID, MLKEM, HybridKey, MlKemKey, hybrid_generate, kmac256, mlkem_generate
 
 DECRYPT_FAILED = "the JWE cannot be decrypted"
@@ -128,9 +133,17 @@ _B64URL = re.compile(r"[A-Za-z0-9_-]*")
 
 
 def _b64u(value, what: str = "value") -> bytes:
+    """Strict base64url: the value must be the canonical encoding of what it decodes to (no
+    spare bits set in the last character), so one JWE has one encoding."""
     if not isinstance(value, str) or not _B64URL.fullmatch(value):
         raise JweError(f"the JWE {what} is not base64url")
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    try:
+        raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    except ValueError:
+        raise JweError(f"the JWE {what} is not base64url") from None
+    if b64u(raw) != value:
+        raise JweError(f"the JWE {what} is not base64url")
+    return raw
 
 
 def b64u(raw: bytes) -> str:
@@ -351,43 +364,7 @@ def hpke_open(number: int, key: DecryptionKey, enc: bytes, info: bytes, aad: byt
     return AESGCM(aead_key).decrypt(nonce, ciphertext, aad)
 
 
-# --- content --------------------------------------------------------------------------------
-
-def _decrypt_content(enc: str, cek: bytes, iv: bytes, ciphertext: bytes, tag: bytes, aad: bytes) -> bytes:
-    size, kind = ENCS[enc]
-    if len(cek) != size:
-        raise ValueError("CEK length")
-    if kind == "gcm":
-        if len(iv) != 12 or len(tag) != 16:
-            raise ValueError("GCM IV or tag length")
-        return AESGCM(cek).decrypt(iv, ciphertext + tag, aad)
-    half = size // 2
-    mac_key, enc_key = cek[:half], cek[half:]
-    hash_name = {16: "sha256", 24: "sha384", 32: "sha512"}[half]
-    if len(iv) != 16 or len(tag) != half:
-        raise ValueError("CBC IV or tag length")
-    al = _i2osp(len(aad) * 8, 8)
-    expected = hmac.new(mac_key, aad + iv + ciphertext + al, hash_name).digest()[:half]
-    if not hmac.compare_digest(expected, tag):
-        raise ValueError("tag")
-    if not ciphertext or len(ciphertext) % 16:
-        raise ValueError("CBC length")
-    decryptor = Cipher(algorithms.AES(enc_key), modes.CBC(iv)).decryptor()
-    padded = decryptor.update(ciphertext) + decryptor.finalize()
-    pad = padded[-1]
-    if not 1 <= pad <= 16 or padded[-pad:] != bytes([pad]) * pad:
-        raise ValueError("padding")
-    return padded[:-pad]
-
-
-def _concat_kdf(z: bytes, algorithm_id: str, apu: bytes, apv: bytes, length: int) -> bytes:
-    other = _lp4(algorithm_id.encode("ascii")) + _lp4(apu) + _lp4(apv) + _i2osp(length * 8, 4)
-    return ConcatKDFHash(hashes.SHA256(), length, other).derive(z)
-
-
-def _lp4(data: bytes) -> bytes:
-    return _i2osp(len(data), 4) + data
-
+# --- content and key management kdf ----------------------------------------------------------
 
 def _mlkem_kdf(ss: bytes, algorithm_id: str, length: int) -> bytes:
     x = _i2osp(len(algorithm_id), 4) + algorithm_id.encode("ascii") + _i2osp(length * 8, 4)
@@ -417,6 +394,8 @@ def decrypt(token: str, keys, allow_cbc: bool = False, algs=None) -> tuple:
     keys: DecryptionKey objects or private JWKs. A key whose kid matches the header's is tried
     first, then every key that fits alg. algs, when given, narrows the accepted alg values.
     """
+    if jose.jwe_oversized(token):
+        raise JweError("the JWE is larger than this client accepts")
     header = parse_header(token)
     head_b64, ek_b64, iv_b64, ct_b64, tag_b64 = token.split(".")
     alg, enc = header.get("alg"), header.get("enc")
@@ -454,40 +433,42 @@ def decrypt(token: str, keys, allow_cbc: bool = False, algs=None) -> tuple:
         encrypted_key, iv, ciphertext, tag = (_b64u(ek_b64), _b64u(iv_b64), _b64u(ct_b64), _b64u(tag_b64))
     except JweError:
         raise JweError(DECRYPT_FAILED) from None
+    standard = jose.jwe_provider(alg) == jose.STANDARD
     for key in candidates:
         try:
+            if standard:
+                _check_standard(alg, header, key, encrypted_key)
+                return header, jose.jwe_decrypt_standard(token, alg, enc, key.key)
             if integrated:
                 if iv or tag:
                     raise ValueError("Integrated HPKE has empty IV and tag")
                 return header, hpke_open(hpke[0], key, encrypted_key, b"", aad, ciphertext)
             cek = _unwrap(alg, enc, header, key, encrypted_key)
-            return header, _decrypt_content(enc, cek, iv, ciphertext, tag, aad)
+            return header, jose.content_decrypt(enc, cek, iv, ciphertext, tag, aad)
         except Exception:
             continue
     raise JweError(DECRYPT_FAILED)
 
 
+def _check_standard(alg: str, header: dict, key: DecryptionKey, encrypted_key: bytes) -> None:
+    """This library's checks on a joserfc row, before joserfc decrypts: the ephemeral key is an
+    EC key on the recipient key's curve with coordinates of the curve's size, and direct key
+    agreement carries no encrypted key."""
+    if alg not in ECDH_ALGS:
+        return
+    epk = header.get("epk")
+    if not isinstance(epk, dict) or epk.get("kty") != "EC" or epk.get("crv") != key.crv:
+        raise ValueError("epk")
+    _curve, size = _CURVES[key.crv]
+    if len(_b64u(epk.get("x"))) != size or len(_b64u(epk.get("y"))) != size:
+        raise ValueError("epk")
+    if ECDH_ALGS[alg] is None and encrypted_key:
+        raise ValueError("direct key agreement has no encrypted key")
+
+
 def _unwrap(alg: str, enc: str, header: dict, key: DecryptionKey, encrypted_key: bytes) -> bytes:
+    """The CEK of an iya key management alg: ML-KEM (direct or with AES Key Wrap) or HPKE-n-KE."""
     cek_size = ENCS[enc][0]
-    if alg == "RSA-OAEP-256":
-        return key.key.decrypt(encrypted_key, padding.OAEP(padding.MGF1(hashes.SHA256()), hashes.SHA256(), None))
-    if alg in ECDH_ALGS:
-        epk = header.get("epk")
-        if not isinstance(epk, dict) or epk.get("kty") != "EC" or epk.get("crv") != key.crv:
-            raise ValueError("epk")
-        curve, size = _CURVES[key.crv]
-        x, y = _b64u(epk.get("x")), _b64u(epk.get("y"))
-        if len(x) != size or len(y) != size:
-            raise ValueError("epk")
-        z = key.key.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(curve(), b"\x04" + x + y))
-        apu = _b64u(header["apu"]) if "apu" in header else b""
-        apv = _b64u(header["apv"]) if "apv" in header else b""
-        kw = ECDH_ALGS[alg]
-        if kw is None:
-            if encrypted_key:
-                raise ValueError("direct key agreement has no encrypted key")
-            return _concat_kdf(z, enc, apu, apv, cek_size)
-        return aes_key_unwrap(_concat_kdf(z, alg, apu, apv, kw), encrypted_key)
     if alg in MLKEM_ALGS:
         ss = key.key.decapsulate(_b64u(header.get("ek"), "ek"))
         kw = MLKEM_ALGS[alg][1]

@@ -11,8 +11,13 @@ draft-ietf-jose-pq-composite-sigs-07 and -03 (both ECDSA encodings).
 XML Signature: rsa-sha256/384/512 and ecdsa-sha256/384 (RFC 9231), ml-dsa-44/65/87 and
 slh-dsa-sha2-128s (draft-eastlake-rfc9231bis-xmlsec-uris-11), pure with an empty context.
 
-ML-DSA, ECDSA, EdDSA and RSA are cryptography's; SLH-DSA is pqcrypto's, because
-cryptography has no SLH-DSA. Nothing here raises on a bad signature: a miss is False.
+Providers (``jose.JWS_PROVIDERS``): RS*, PS*, ES*, ES256K, EdDSA and Ed25519 are joserfc's
+(``standard``); the key is checked here first (RSA of 2048 bits or more, an odd exponent of 3 or
+more, coordinates of the curve's size). ML-DSA, SLH-DSA and the composites are this module's
+own (``iya``): ML-DSA and the ECDSA and EdDSA halves of a composite on cryptography, SLH-DSA on
+pqcrypto, because cryptography has no SLH-DSA. XML Signature is verified here on cryptography
+(no part of this library consumes XML today; that verifier is unchanged).
+Nothing here raises on a bad signature: a miss is False.
 """
 
 from __future__ import annotations
@@ -26,6 +31,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, mldsa, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature, encode_dss_signature
 from pqcrypto.sign import slh_dsa_sha2_128s, slh_dsa_shake_128s
+
+from . import jose
 
 MIN_RSA_BITS = 2048
 
@@ -87,9 +94,16 @@ JWS_ALGS = {
 
 
 def _b64u(value) -> bytes:
+    """Strict base64url: the canonical encoding only (no spare bits in the last character)."""
     if not isinstance(value, str) or not _B64URL.fullmatch(value):
         raise ValueError("a key member is not base64url")
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    try:
+        raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    except ValueError:
+        raise ValueError("a key member is not base64url") from None
+    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != value:
+        raise ValueError("a key member is not base64url")
+    return raw
 
 
 def _uint(value) -> int:
@@ -128,14 +142,22 @@ def _call(verify, *args) -> bool:
 
 
 class JwsKey:
-    """A public key bound to one JWS algorithm. verify() is True or False, never an exception."""
+    """A public key bound to one JWS algorithm. verify() is True or False, never an exception.
 
-    def __init__(self, alg: str, check):
+    provider is jose.STANDARD (native is the joserfc key, and joserfc's model verifies) or
+    jose.IYA (this module's check verifies, through the model jose registered with joserfc).
+    """
+
+    def __init__(self, alg: str, check=None, native=None):
         self.alg = alg
+        self.provider = jose.jws_provider(alg)
+        self.native = native
         self._check = check
 
     def verify(self, data: bytes, signature: bytes) -> bool:
         try:
+            if self.provider == jose.STANDARD:
+                return bool(jose.jws_model(self.alg).verify(data, signature, self.native))
             return bool(self._check(data, signature))
         except Exception:
             return False
@@ -166,32 +188,18 @@ def jws_key(jwk: dict, alg: str) -> JwsKey:
             raise ValueError(f"the RSA key has {n.bit_length()} bits, under {MIN_RSA_BITS}")
         if e < 3 or e % 2 == 0:
             raise ValueError("the RSA exponent is below 3 or even")
-        key = rsa.RSAPublicNumbers(e, n).public_key()
-        digest = _SHA["sha" + alg[2:]]
-        size = (n.bit_length() + 7) // 8
-        if alg.startswith("PS"):
-            def check(data, signature):
-                pss = padding.PSS(mgf=padding.MGF1(digest()), salt_length=digest.digest_size)
-                return len(signature) == size and _call(key.verify, signature, data, pss, digest())
-        else:
-            def check(data, signature):
-                return len(signature) == size and _call(key.verify, signature, data, padding.PKCS1v15(), digest())
-        return JwsKey(alg, check)
+        return _standard(jwk, alg)
     if kty == "EC":
-        crv, hash_name = _ECDSA[alg]
-        curve, size = _EC[crv]
-        x, y = _b64u(jwk.get("x")), _b64u(jwk.get("y"))
-        if len(x) != size or len(y) != size:
+        crv = _ECDSA[alg][0]
+        size = _EC[crv][1]
+        if len(_b64u(jwk.get("x"))) != size or len(_b64u(jwk.get("y"))) != size:
             raise ValueError(f"the {crv} key's coordinates are not {size} octets")
-        key = ec.EllipticCurvePublicKey.from_encoded_point(curve(), b"\x04" + x + y)
-        return JwsKey(alg, lambda data, signature: _ecdsa_raw(key, hash_name, size, data, signature))
+        return _standard(jwk, alg)
     if kty == "OKP":
-        cls, key_size, sig_size = _OKP[jwk["crv"]]
-        raw = _b64u(jwk.get("x"))
-        if len(raw) != key_size:
+        key_size = _OKP[jwk["crv"]][1]
+        if len(_b64u(jwk.get("x"))) != key_size:
             raise ValueError(f"the {jwk['crv']} key is not {key_size} octets")
-        key = cls.from_public_bytes(raw)
-        return JwsKey(alg, lambda data, signature: len(signature) == sig_size and _call(key.verify, signature, data))
+        return _standard(jwk, alg)
     pub = _b64u(jwk.get("pub"))
     if alg in _MLDSA:
         cls, key_size, sig_size = _MLDSA[alg]
@@ -205,6 +213,16 @@ def jws_key(jwk: dict, alg: str) -> JwsKey:
             raise ValueError(f"the {alg} key is not {key_size} octets")
         return JwsKey(alg, lambda data, signature: len(signature) == sig_size and _call(module.verify, pub, data, signature))
     return JwsKey(alg, _composite(alg, pub))
+
+
+def _standard(jwk: dict, alg: str) -> JwsKey:
+    """A joserfc key for a standard row, checked by joserfc's model for alg (type, curve)."""
+    native = jose.import_public_jwk(jwk)
+    try:
+        jose.jws_model(alg).check_key(native)
+    except Exception as err:
+        raise jose._fail(f"the key does not fit {alg}", err) from None
+    return JwsKey(alg, native=native)
 
 
 def _composite(alg: str, pub: bytes):
