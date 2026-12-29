@@ -12,9 +12,11 @@
   barrier from many threads, all succeed, and a tampered token still fails in every thread.
 """
 
+import base64
 import json
 import sys
 import threading
+import warnings
 from pathlib import Path
 
 import pytest
@@ -52,16 +54,59 @@ def test_iya_rows_name_their_expected_release_and_joserfc_lacks_them(table, nati
             assert alg in native, f"{alg} is a standard row and joserfc does not have it"
 
 
-def test_the_iya_jws_rows_are_registered_with_joserfc_once():
+def test_the_iya_jws_rows_stay_out_of_joserfcs_own_table():
     from joserfc.jws import JWSRegistry
 
     for alg, (provider, _why) in jose.JWS_PROVIDERS.items():
         if provider == jose.IYA:
-            assert JWSRegistry.algorithms[alg].name == alg
+            assert alg not in JWSRegistry.algorithms
             assert alg not in JWSRegistry.recommended
-    before = dict(JWSRegistry.algorithms)
-    jose._register_once()
-    assert JWSRegistry.algorithms == before
+            assert jose.jws_model(alg).name == alg
+    assert set(JWSRegistry.algorithms) == jose.NATIVE_JWS_ALGS
+
+
+_JOSERFC_PROBE = """
+import json, sys, warnings
+warnings.simplefilter("ignore")
+if sys.argv[1] == "with":
+    import oidc_caep_risc  # noqa: F401
+from joserfc import jws
+from joserfc.jwk import JWKRegistry
+from joserfc.jws import JWSRegistry
+keys = json.load(sys.stdin)
+out = {}
+for name, jwk in keys.items():
+    key = JWKRegistry.import_key(jwk)
+    for strategy in (JWSRegistry.Strategy.SECURITY, JWSRegistry.Strategy.RECOMMENDED):
+        found = JWSRegistry.guess_algorithm(key, strategy)
+        out[name + str(strategy)] = found.name if found else None
+    out[name + "filter"] = [m.name for m in JWSRegistry.filter_algorithms(key)]
+    alg = {"RSA": "RS256", "EC": "ES256", "OKP": "EdDSA", "oct": "HS256"}[jwk["kty"]]
+    token = jws.serialize_compact({"alg": alg}, b"probe", key, algorithms=[alg])
+    out[name + "decode"] = jws.deserialize_compact(token, key, algorithms=[alg]).payload.decode()
+    out[name + "sorted"] = sorted(JWSRegistry.algorithms)
+print(json.dumps(out, sort_keys=True))
+"""
+
+
+def test_importing_the_library_leaves_joserfc_as_it_ships():
+    import subprocess
+
+    from joserfc.jwk import ECKey, OctKey, OKPKey, RSAKey
+
+    keys = {
+        "rsa": RSAKey.generate_key(2048).as_dict(private=True),
+        "ec": ECKey.generate_key("P-256").as_dict(private=True),
+        "okp": OKPKey.generate_key("Ed25519").as_dict(private=True),
+        "oct": OctKey.generate_key(256).as_dict(private=True),
+    }
+    runs = {}
+    for mode in ("without", "with"):
+        done = subprocess.run([sys.executable, "-c", _JOSERFC_PROBE, mode], input=json.dumps(keys),
+                              capture_output=True, text=True, check=True)
+        runs[mode] = json.loads(done.stdout)
+    assert runs["with"] == runs["without"]
+    assert runs["with"]["rsaStrategy.SECURITY"] is not None
 
 
 def test_the_allow_list_is_the_one_alg():
@@ -130,3 +175,151 @@ def test_mixed_providers_verify_and_decrypt_concurrently(_switch_often):
     for worker in workers:
         worker.join()
     assert failures == []
+
+
+# --- the refusals the joserfc route keeps or adds ------------------------------------------------
+
+_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+
+def _non_canonical(segment):
+    """The same octets with a spare low bit set in the last character, or None when the segment
+    has no spare bits (its length is a multiple of four)."""
+    spare = {2: 4, 3: 2}.get(len(segment) % 4)
+    if not spare:
+        return None
+    index = _ALPHABET.index(segment[-1])
+    changed = segment[:-1] + _ALPHABET[index ^ 1]
+    pad = "=" * (-len(changed) % 4)
+    assert base64.urlsafe_b64decode(changed + pad) == base64.urlsafe_b64decode(segment + pad)
+    return changed
+
+
+def _variants(token):
+    parts = token.split(".")
+    for at, part in enumerate(parts):
+        changed = _non_canonical(part) if part else None
+        if changed is not None:
+            yield at, ".".join(parts[:at] + [changed] + parts[at + 1:])
+
+
+@pytest.mark.parametrize("name", ["ES256.json", "EdDSA-ed448.json", "ML-DSA-44.json",
+                                  "ML-DSA-87-ES384-draft07.json"])
+def test_a_jws_segment_with_spare_bits_set_is_refused(name):
+    from oidc_caep_risc import OidcError
+
+    vector = _jws(name)
+    tried = 0
+    for _at, token in _variants(vector["token"]):
+        tried += 1
+        with pytest.raises(OidcError) as caught:
+            verify_compact_jws(token, vector["jwks"]["keys"])
+        assert caught.value.code == "signature"
+    assert tried
+
+
+@pytest.mark.parametrize("name", ["RSA-OAEP-256__A256GCM.json", "ECDH-ES+A128KW__A256GCM.json",
+                                  "ML-KEM-768__A256GCM.json", "HPKE-10-KE__A256GCM.json", "HPKE-0.json"])
+def test_a_jwe_segment_with_spare_bits_set_is_refused(name):
+    vector = _jwe(name)
+    tried = 0
+    for _at, token in _variants(vector["jwe"]):
+        tried += 1
+        with pytest.raises(jwe.JweError):
+            jwe.decrypt(token, [vector["recipient_private_jwk"]], allow_cbc=True)
+    assert tried
+
+
+def test_a_jwk_member_with_spare_bits_set_is_refused():
+    from oidc_caep_risc import OidcError
+
+    for name, member in (("ML-DSA-44.json", "pub"), ("ES256.json", "x"), ("EdDSA-ed25519.json", "x")):
+        vector = _jws(name)
+        key = dict(vector["jwks"]["keys"][0])
+        changed = _non_canonical(key[member])
+        if changed is None:
+            continue
+        key[member] = changed
+        with pytest.raises(OidcError):
+            verify_compact_jws(vector["token"], [key])
+
+
+def _replicated_iss_jwe(alg):
+    from jwe_encrypt import encrypt
+
+    jwk = jwe.generate_key(alg)
+    token = encrypt("payload", jwe.public_jwk(jwk), alg, cty=None, extra={"iss": "https://op.example"})
+    return token, jwk
+
+
+@pytest.mark.parametrize("alg", ["RSA-OAEP-256", "ECDH-ES", "ML-KEM-768"])
+def test_a_jwe_header_with_a_replicated_claim_decrypts_on_both_routes(alg):
+    token, jwk = _replicated_iss_jwe(alg)
+    header, plaintext = jwe.decrypt(token, [jwk])
+    assert header["iss"] == "https://op.example"
+    assert plaintext == b"payload"
+
+
+def test_eddsa_verifies_with_warnings_as_errors():
+    for name in ("EdDSA-ed25519.json", "EdDSA-ed448.json"):
+        vector = _jws(name)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert verify_compact_jws(vector["token"], vector["jwks"]["keys"])["payload"] == vector["payload"]
+
+
+def _with_header(token, header):
+    _head, body, sig = token.split(".")
+    head = base64.urlsafe_b64encode(json.dumps(header).encode()).rstrip(b"=").decode()
+    return f"{head}.{body}.{sig}"
+
+
+@pytest.mark.parametrize("crit", [None, [], ["exp"], "b64", 7])
+def test_any_crit_member_is_refused(crit):
+    from oidc_caep_risc import OidcError, validate_id_token
+
+    vector = _jws("ES256.json")
+    header = dict(json.loads(base64.urlsafe_b64decode(vector["token"].split(".")[0] + "==")), crit=crit)
+    token = _with_header(vector["token"], header)
+    with pytest.raises(OidcError, match="crit"):
+        verify_compact_jws(token, vector["jwks"]["keys"])
+    with pytest.raises(OidcError, match="crit"):
+        validate_id_token(token, {"algorithms": ["ES256"], "jwks": vector["jwks"]["keys"]})
+
+
+@pytest.mark.parametrize("member,value", [("kid", 5), ("kid", None), ("b64", "no"), ("jwk", 7),
+                                          ("x5c", "one"), ("typ", 3), ("alg", ["ES256"])])
+def test_a_header_member_of_the_wrong_type_is_an_oidc_error(member, value):
+    from oidc_caep_risc import OidcError, validate_id_token
+
+    vector = _jws("ES256.json")
+    header = dict(json.loads(base64.urlsafe_b64decode(vector["token"].split(".")[0] + "==")))
+    header[member] = value
+    token = _with_header(vector["token"], header)
+    with pytest.raises(OidcError):
+        verify_compact_jws(token, vector["jwks"]["keys"])
+    with pytest.raises(OidcError):
+        validate_id_token(token, {"algorithms": ["ES256"], "jwks": vector["jwks"]["keys"], "issuer": "x",
+                                  "clientId": "y"})
+
+
+def test_an_oversized_token_is_refused_with_its_own_message():
+    from oidc_caep_risc import OidcError, validate_id_token
+
+    vector = _jws("ES256.json")
+    head, body, sig = vector["token"].split(".")
+    big = f"{head}.{body}.{'A' * (jose.JWS_MAX_SIGNATURE + 1)}"
+    with pytest.raises(OidcError, match="the SET is larger than this receiver accepts"):
+        verify_compact_jws(big, vector["jwks"]["keys"])
+    with pytest.raises(OidcError, match="the ID token is larger than this client accepts"):
+        validate_id_token(big, {"algorithms": ["ES256"], "jwks": vector["jwks"]["keys"]})
+    box = _jwe("RSA-OAEP-256__A256GCM.json")
+    parts = box["jwe"].split(".")
+    parts[3] = "A" * (jose.JWE_MAX_CIPHERTEXT + 1)
+    with pytest.raises(jwe.JweError, match="the JWE is larger than this client accepts"):
+        jwe.decrypt(".".join(parts), [box["recipient_private_jwk"]])
+
+
+def test_a_post_quantum_token_fits_the_limits():
+    for name in ("SLH-DSA-SHA2-128s.json", "ML-DSA-87.json", "ML-DSA-87-Ed448-draft03.json"):
+        assert not jose.jws_oversized(_jws(name)["token"])

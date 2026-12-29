@@ -133,9 +133,17 @@ _B64URL = re.compile(r"[A-Za-z0-9_-]*")
 
 
 def _b64u(value, what: str = "value") -> bytes:
+    """Strict base64url: the value must be the canonical encoding of what it decodes to (no
+    spare bits set in the last character), so one JWE has one encoding."""
     if not isinstance(value, str) or not _B64URL.fullmatch(value):
         raise JweError(f"the JWE {what} is not base64url")
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    try:
+        raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    except ValueError:
+        raise JweError(f"the JWE {what} is not base64url") from None
+    if b64u(raw) != value:
+        raise JweError(f"the JWE {what} is not base64url")
+    return raw
 
 
 def b64u(raw: bytes) -> str:
@@ -386,6 +394,8 @@ def decrypt(token: str, keys, allow_cbc: bool = False, algs=None) -> tuple:
     keys: DecryptionKey objects or private JWKs. A key whose kid matches the header's is tried
     first, then every key that fits alg. algs, when given, narrows the accepted alg values.
     """
+    if jose.jwe_oversized(token):
+        raise JweError("the JWE is larger than this client accepts")
     header = parse_header(token)
     head_b64, ek_b64, iv_b64, ct_b64, tag_b64 = token.split(".")
     alg, enc = header.get("alg"), header.get("enc")

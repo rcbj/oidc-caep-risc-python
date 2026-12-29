@@ -94,9 +94,16 @@ JWS_ALGS = {
 
 
 def _b64u(value) -> bytes:
+    """Strict base64url: the canonical encoding only (no spare bits in the last character)."""
     if not isinstance(value, str) or not _B64URL.fullmatch(value):
         raise ValueError("a key member is not base64url")
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    try:
+        raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    except ValueError:
+        raise ValueError("a key member is not base64url") from None
+    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != value:
+        raise ValueError("a key member is not base64url")
+    return raw
 
 
 def _uint(value) -> int:
@@ -211,7 +218,10 @@ def jws_key(jwk: dict, alg: str) -> JwsKey:
 def _standard(jwk: dict, alg: str) -> JwsKey:
     """A joserfc key for a standard row, checked by joserfc's model for alg (type, curve)."""
     native = jose.import_public_jwk(jwk)
-    jose.jws_model(alg).check_key(native)
+    try:
+        jose.jws_model(alg).check_key(native)
+    except Exception as err:
+        raise jose._fail(f"the key does not fit {alg}", err) from None
     return JwsKey(alg, native=native)
 
 

@@ -22,6 +22,8 @@ def verify_compact_jws(token, keys):
     parts = token.split(".")
     if len(parts) != 3 or not parts[0] or not parts[1] or not parts[2]:
         raise OidcError("signature", "the SET is not a compact JWS")
+    if jose.jws_oversized(token):
+        raise OidcError("signature", "the SET is larger than this receiver accepts")
     try:
         header = json.loads(b64url_decode(parts[0], "header").decode("utf-8"))
         payload = json.loads(b64url_decode(parts[1], "payload").decode("utf-8"))
@@ -41,7 +43,7 @@ def verify_compact_jws(token, keys):
             "signature",
             f"the SET is signed with {alg or '(no alg)'}, which this receiver does not verify ({', '.join(SUPPORTED_JWS_ALGS)})",
         )
-    if "crit" in header and header["crit"] is not None:
+    if "crit" in header:
         raise OidcError("signature", "the SET's header has a crit member this receiver does not understand")
     kid = header.get("kid") if isinstance(header.get("kid"), str) else None
     candidates = [

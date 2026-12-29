@@ -10,8 +10,10 @@ Two providers stand behind this module:
 * ``iya``: this library's own code, for the algorithms joserfc does not have: ML-DSA, SLH-DSA
   and the composite ML-DSA signatures (no AKP key type in joserfc), and the ML-KEM and HPKE
   key management of draft-ietf-jose-pqc-kem and draft-ietf-jose-hpke-encrypt. The signature
-  algorithms are registered with joserfc as ``JWSAlgModel`` objects, once, at import, so joserfc
-  still parses those tokens and applies the allow-list; the JWE ones are dispatched on ``alg``
+  algorithms are ``JWSAlgModel`` objects built once, at import, and held in this module's own
+  table (never joserfc's class-level one, which every other joserfc caller in the process
+  walks); this library's registry subclass finds them there, so joserfc still parses those
+  tokens and applies the allow-list; the JWE ones are dispatched on ``alg``
   before joserfc is called, because joserfc's compact JWE has no place for Integrated HPKE (no
   ``enc``) or the ``ek`` header.
 
@@ -29,18 +31,63 @@ from __future__ import annotations
 
 import base64
 import json
-import threading
+import logging
 
 from joserfc import jwe as _jwe
 from joserfc import jws as _jws
 from joserfc.jwk import ECKey, JWKRegistry, OKPKey, RSAKey
+from joserfc.errors import InvalidKeyTypeError, UnsupportedAlgorithmError
 from joserfc.jws import JWSRegistry
 from joserfc.util import urlsafe_b64decode
+
+_log = logging.getLogger(__name__)
+
+# Size limits, in octets of the ENCODED (base64url) segments, applied before anything is
+# decoded, on both providers. Wide enough for an ML-DSA-87 x5c chain or jwk in a header, an ID
+# Token or SET with many claims, an SLH-DSA signature (7856 octets, 10475 encoded), and a nested
+# JWS of that size inside a JWE. joserfc's own defaults (a 512-octet header, a 1024-octet
+# signature) are for the classical algorithms and would refuse every post-quantum token.
+JWS_MAX_HEADER = 64 * 1024
+JWS_MAX_PAYLOAD = 1024 * 1024
+JWS_MAX_SIGNATURE = 16 * 1024
+JWE_MAX_HEADER = 64 * 1024
+JWE_MAX_ENCRYPTED_KEY = 16 * 1024
+JWE_MAX_IV = 64
+JWE_MAX_CIPHERTEXT = 2 * 1024 * 1024
+JWE_MAX_TAG = 128
+
+
+class JoseFailure(ValueError):
+    """A provider failed. The message is fixed; joserfc's own text is logged at debug only."""
+
+
+def _fail(message: str, err: BaseException) -> JoseFailure:
+    _log.debug("%s: %s: %s", message, type(err).__name__, err)
+    return JoseFailure(message)
+
+
+def jws_oversized(token) -> bool:
+    """True when a compact JWS segment is over its limit (the caller refuses it with its own
+    fixed message). A token that is not three segments is not judged here."""
+    parts = token.split(".") if isinstance(token, str) else []
+    if len(parts) != 3:
+        return False
+    return (len(parts[0]) > JWS_MAX_HEADER or len(parts[1]) > JWS_MAX_PAYLOAD
+            or len(parts[2]) > JWS_MAX_SIGNATURE)
+
+
+def jwe_oversized(token) -> bool:
+    """True when a compact JWE segment is over its limit."""
+    parts = token.split(".") if isinstance(token, str) else []
+    if len(parts) != 5:
+        return False
+    limits = (JWE_MAX_HEADER, JWE_MAX_ENCRYPTED_KEY, JWE_MAX_IV, JWE_MAX_CIPHERTEXT, JWE_MAX_TAG)
+    return any(len(part) > limit for part, limit in zip(parts, limits))
 
 STANDARD = "standard"
 IYA = "iya"
 
-# What joserfc itself offers, read before anything here is registered with it.
+# What joserfc itself offers. Nothing here is registered with it.
 NATIVE_JWS_ALGS = frozenset(JWSRegistry.algorithms)
 NATIVE_JWE_ALGS = frozenset(_jwe.JWERegistry.algorithms["alg"])
 NATIVE_JWE_ENCS = frozenset(_jwe.JWERegistry.algorithms["enc"])
@@ -113,7 +160,7 @@ class _IyaJwsAlgorithm(_jws.JWSAlgModel):
 
     def check_key(self, key) -> None:
         if getattr(key, "alg", None) != self.name:
-            raise ValueError(f"the key is not a {self.name} key")
+            raise InvalidKeyTypeError(f"the key is not a {self.name} key")
 
     def sign(self, msg: bytes, key) -> bytes:
         return key.sign(msg)
@@ -122,37 +169,48 @@ class _IyaJwsAlgorithm(_jws.JWSAlgModel):
         return bool(key.verify(msg, sig))
 
 
+# The iya signature models, built once at import and never changed. They are NOT put in
+# joserfc's class-level JWSRegistry.algorithms: that table is walked by every joserfc caller in
+# the process (guess_algorithm, filter_algorithms), which must see joserfc as it ships.
+_IYA_JWS_MODELS = {
+    alg: _IyaJwsAlgorithm(alg) for alg, (provider, _why) in JWS_PROVIDERS.items() if provider == IYA
+}
+
+
 class _Registry(JWSRegistry):
     """A per-call JWS registry. Its allow-list is the one alg being verified or signed.
+
+    get_alg applies the allow-list itself and finds an iya row in this module's own table. It
+    emits no SecurityWarning: the alg was chosen by this library's configuration (iya-sts signs
+    EdDSA, which joserfc warns about since RFC 9864), and a caller running with warnings as
+    errors must still verify it.
 
     The size limits are wide enough for SLH-DSA signatures and an ML-DSA-87 public key in a DPoP
     header; joserfc's defaults (a 1024-octet signature) are for the classical algorithms.
     """
 
-    max_header_length = 64 * 1024
-    max_payload_length = 1024 * 1024
-    max_signature_length = 16 * 1024
+    max_header_length = JWS_MAX_HEADER
+    max_payload_length = JWS_MAX_PAYLOAD
+    max_signature_length = JWS_MAX_SIGNATURE
+
+    def get_alg(self, name: str):
+        if not self.allowed or name not in self.allowed:
+            raise UnsupportedAlgorithmError(f"Algorithm of '{name}' is not allowed")
+        model = _IYA_JWS_MODELS.get(name) if jws_provider(name) == IYA else None
+        if model is None and jws_provider(name) == STANDARD:
+            model = JWSRegistry.algorithms.get(name)
+        if model is None:
+            raise UnsupportedAlgorithmError(f"Algorithm of '{name}' is not supported")
+        return model
 
 
 class _JweRegistry(_jwe.JWERegistry):
-    max_protected_header_length = 64 * 1024
-    max_encrypted_key_length = 16 * 1024
-    max_ciphertext_length = 1024 * 1024
-    max_aad_length = 64 * 1024
-
-
-_REGISTER_LOCK = threading.Lock()
-
-
-def _register_once() -> None:
-    """Registers every iya JWS row with joserfc's class-level table. Runs once, at import."""
-    with _REGISTER_LOCK:
-        for alg, (provider, _why) in JWS_PROVIDERS.items():
-            if provider == IYA and alg not in JWSRegistry.algorithms:
-                JWSRegistry.register(_IyaJwsAlgorithm(alg))
-
-
-_register_once()
+    max_protected_header_length = JWE_MAX_HEADER
+    max_encrypted_key_length = JWE_MAX_ENCRYPTED_KEY
+    max_initialization_vector_length = JWE_MAX_IV
+    max_ciphertext_length = JWE_MAX_CIPHERTEXT
+    max_auth_tag_length = JWE_MAX_TAG
+    max_aad_length = JWE_MAX_HEADER
 
 
 def jws_registry(alg: str) -> JWSRegistry:
@@ -170,8 +228,11 @@ def import_public_jwk(jwk: dict):
     kty = jwk.get("kty")
     members = {"RSA": ("kty", "n", "e"), "EC": ("kty", "crv", "x", "y"), "OKP": ("kty", "crv", "x")}.get(kty)
     if members is None:
-        raise ValueError(f"a {kty} key is not one the standard provider reads")
-    return JWKRegistry.import_key({name: jwk[name] for name in members if name in jwk})
+        raise JoseFailure(f"a {kty} key is not one the standard provider reads")
+    try:
+        return JWKRegistry.import_key({name: jwk[name] for name in members if name in jwk})
+    except Exception as err:
+        raise _fail(f"the {kty} key's members are not a valid {kty} public key", err) from None
 
 
 def import_native_key(key):
@@ -179,13 +240,18 @@ def import_native_key(key):
     from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
 
     if isinstance(key, (rsa.RSAPrivateKey, rsa.RSAPublicKey)):
-        return RSAKey.import_key(key)
-    if isinstance(key, (ec.EllipticCurvePrivateKey, ec.EllipticCurvePublicKey)):
-        return ECKey.import_key(key)
-    if isinstance(key, (ed25519.Ed25519PrivateKey, ed25519.Ed25519PublicKey,
-                        ed448.Ed448PrivateKey, ed448.Ed448PublicKey)):
-        return OKPKey.import_key(key)
-    raise ValueError(f"a {type(key).__name__} is not a key the standard provider reads")
+        cls = RSAKey
+    elif isinstance(key, (ec.EllipticCurvePrivateKey, ec.EllipticCurvePublicKey)):
+        cls = ECKey
+    elif isinstance(key, (ed25519.Ed25519PrivateKey, ed25519.Ed25519PublicKey,
+                          ed448.Ed448PrivateKey, ed448.Ed448PublicKey)):
+        cls = OKPKey
+    else:
+        raise JoseFailure(f"a {type(key).__name__} is not a key the standard provider reads")
+    try:
+        return cls.import_key(key)
+    except Exception as err:
+        raise _fail(f"the {cls.key_type} key cannot be read by the standard provider", err) from None
 
 
 def _b64u(raw: bytes) -> str:
@@ -213,8 +279,17 @@ def verify_compact(token: str, key) -> bool:
         signing_input = obj.segments["header"] + b"." + obj.segments["payload"]
         signature = urlsafe_b64decode(obj.segments["signature"])
         return bool(model.verify(signing_input, signature, key))
-    except Exception:
+    except Exception as err:
+        _log.debug("JWS verification failed: %s: %s", type(err).__name__, err)
         return False
+
+
+def sign_bytes(alg: str, data: bytes, native) -> bytes:
+    """The signature of data by joserfc's model for a standard alg with a joserfc key."""
+    try:
+        return jws_model(alg).sign(data, native)
+    except Exception as err:
+        raise _fail(f"the {alg} signature could not be made", err) from None
 
 
 def sign_compact(header: dict, payload: dict, signer) -> str:
@@ -223,22 +298,27 @@ def sign_compact(header: dict, payload: dict, signer) -> str:
     header["alg"] must be the signer's alg. joserfc checks the header and the allow-list; a
     standard alg is serialized and signed by joserfc, an iya alg by its registered model.
     """
-    alg = header["alg"]
-    registry = jws_registry(alg)
-    registry.check_header(header)
-    model = registry.get_alg(alg)
-    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    if jws_provider(alg) == STANDARD:
-        return _jws.serialize_compact(dict(header), body, signer.native_key(), registry=registry)
-    model.check_key(signer)
-    signing_input = (_b64u(json.dumps(header, separators=(",", ":")).encode("utf-8")) + "." + _b64u(body))
-    return signing_input + "." + _b64u(model.sign(signing_input.encode("ascii"), signer))
+    alg = header.get("alg")
+    try:
+        registry = jws_registry(alg)
+        registry.check_header(header)
+        model = registry.get_alg(alg)
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        if jws_provider(alg) == STANDARD:
+            return _jws.serialize_compact(dict(header), body, signer.native_key(), registry=registry)
+        model.check_key(signer)
+        signing_input = (_b64u(json.dumps(header, separators=(",", ":")).encode("utf-8")) + "." + _b64u(body))
+        return signing_input + "." + _b64u(model.sign(signing_input.encode("ascii"), signer))
+    except Exception as err:
+        raise _fail(f"the {alg} JWS could not be made", err) from None
 
 
 # --- JWE --------------------------------------------------------------------------------------
 
 def jwe_registry(alg: str, enc: str) -> _jwe.JWERegistry:
-    return _JweRegistry(algorithms=[alg, enc])
+    """Allows alg and enc only. Header members joserfc does not register (RFC 7519 section 5.3's
+    replicated claims, say) are accepted, as on the iya route and on the JWS side."""
+    return _JweRegistry(algorithms=[alg, enc], strict_check_header=False)
 
 
 def jwe_decrypt_standard(token: str, alg: str, enc: str, native_key) -> bytes:

@@ -293,7 +293,7 @@ def _standard_sign(key):
     native = jose.import_native_key(key)
 
     def sign(chosen, data):
-        return jose.jws_model(chosen).sign(data, native)
+        return jose.sign_bytes(chosen, data, native)
 
     return sign, native
 

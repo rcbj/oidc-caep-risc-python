@@ -143,6 +143,8 @@ def validate_id_token(token, checks):
     requireTyp: the header must carry typ (JWT or application/jwt). requireAtHash: with
     accessToken given, at_hash must be present. Without them each is checked when present.
     """
+    if jose.jws_oversized(token):
+        raise OidcError("signature", "the ID token is larger than this client accepts")
     try:
         header = _decode_part(token, 0, "header")
     except OidcError:
@@ -151,7 +153,7 @@ def validate_id_token(token, checks):
     algorithms = checks.get("algorithms") or []
     if alg not in algorithms:
         raise OidcError("signature", f"the ID token is signed with {alg or '(no alg)'}, which this client does not accept")
-    if "crit" in header and header["crit"] is not None:
+    if "crit" in header:
         raise OidcError("validation", "the ID token has a crit header this client does not understand")
     typ = "" if header.get("typ") is None else str(header.get("typ")).lower()
     if not typ and checks.get("requireTyp"):

@@ -84,7 +84,10 @@ def load_private_key(pem, alg=None, what="privateKey"):
 
 
 def _hmac_key(key):
-    return OctKey.import_key(key if isinstance(key, bytes) else str(key).encode("utf-8"))
+    try:
+        return OctKey.import_key(key if isinstance(key, bytes) else str(key).encode("utf-8"))
+    except Exception as err:
+        raise jose._fail("the client secret cannot be used as an HMAC key", err) from None
 
 
 def hmac_jws_key(secret, alg):
@@ -102,13 +105,13 @@ def sign_jws(key, alg, signing_input):
             raise OidcError("protocol", f"the JWS could not be signed with {alg}: {err}", cause=err) from err
     spec = _ALG[alg]
     try:
-        model = jose.jws_model(alg)
         native = _hmac_key(key) if spec[2] == "hmac" else jose.import_native_key(key)
-        return model.sign(signing_input, native)
+        return jose.sign_bytes(alg, signing_input, native)
     except OidcError:
         raise
     except Exception as err:
-        raise OidcError("protocol", f"the client assertion could not be signed: {err}", cause=err) from err
+        message = str(err) if isinstance(err, jose.JoseFailure) else "the key cannot sign it"
+        raise OidcError("protocol", f"the client assertion could not be signed: {message}", cause=err) from err
 
 
 def verify_signature(key, alg, signing_input, signature):
