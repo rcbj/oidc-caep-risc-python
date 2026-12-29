@@ -8,13 +8,13 @@ on Ed448 is refused here: iya-sts refuses an Ed448 DPoP proof until rcbj/iya-sts
 """
 
 import hashlib
-import json
 import re
 import threading
 import time
 import uuid
 from urllib.parse import urlsplit, urlunsplit
 
+from . import jose
 from .b64 import b64url_encode
 from .errors import OidcError
 from .keys import load_private_key
@@ -119,10 +119,4 @@ class DPoPKey:
             payload["nonce"] = nonce
         if access_token:
             payload["ath"] = access_token_hash(access_token)
-        signing_input = (
-            b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
-            + "."
-            + b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-        )
-        signature = self._signer.sign(signing_input.encode("ascii"))
-        return signing_input + "." + b64url_encode(signature)
+        return jose.sign_compact(header, payload, self._signer)

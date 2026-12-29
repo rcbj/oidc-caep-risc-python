@@ -23,8 +23,8 @@ def _d(value):
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
 
-def encrypt(plaintext: str, jwk: dict, alg: str, enc: str = "A256GCM", cty="JWT") -> str:
-    header = {"alg": alg, "enc": enc, "typ": "JWT", "kid": jwk.get("kid")}
+def encrypt(plaintext: str, jwk: dict, alg: str, enc: str = "A256GCM", cty="JWT", extra=None) -> str:
+    header = {"alg": alg, "enc": enc, "typ": "JWT", "kid": jwk.get("kid"), **(extra or {})}
     if cty:
         header["cty"] = cty
     encrypted_key = b""
