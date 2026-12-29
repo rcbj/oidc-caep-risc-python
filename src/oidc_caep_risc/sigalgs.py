@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 import re
 
 from cryptography import x509
@@ -35,6 +36,18 @@ from pqcrypto.sign import slh_dsa_sha2_128s, slh_dsa_shake_128s
 from . import jose
 
 MIN_RSA_BITS = 2048
+
+_log = logging.getLogger(__name__)
+
+
+def _load(alg: str, build, *args):
+    """A public key from cryptography's constructor, or ValueError with this library's fixed
+    message; cryptography's own text is logged at debug and never reaches a caller."""
+    try:
+        return build(*args)
+    except Exception as err:
+        _log.debug("the %s key could not be loaded: %s: %s", alg, type(err).__name__, err)
+        raise ValueError(f"the {alg} key is not a valid public key") from None
 
 _SHA = {"sha256": hashes.SHA256, "sha384": hashes.SHA384, "sha512": hashes.SHA512}
 _B64URL = re.compile(r"[A-Za-z0-9_-]*")
@@ -205,7 +218,7 @@ def jws_key(jwk: dict, alg: str) -> JwsKey:
         cls, key_size, sig_size = _MLDSA[alg]
         if len(pub) != key_size:
             raise ValueError(f"the {alg} key is not {key_size} octets")
-        key = cls.from_public_bytes(pub)
+        key = _load(alg, cls.from_public_bytes, pub)
         return JwsKey(alg, lambda data, signature: len(signature) == sig_size and _call(key.verify, signature, data))
     if alg in _SLHDSA:
         module, key_size, sig_size = _SLHDSA[alg]
@@ -228,13 +241,13 @@ def _standard(jwk: dict, alg: str) -> JwsKey:
 def _composite(alg: str, pub: bytes):
     ml_name, trad, trad_hash, prehash, label = _COMPOSITE[alg]
     ml_cls, ml_key_size, ml_sig_size = _MLDSA[ml_name]
-    ml_key = ml_cls.from_public_bytes(pub[:ml_key_size])
+    ml_key = _load(alg, ml_cls.from_public_bytes, pub[:ml_key_size])
     trad_pub = pub[ml_key_size:]
     if trad in _OKP:
         cls, key_size, sig_size = _OKP[trad]
         if len(trad_pub) != key_size:
             raise ValueError(f"the {alg} key is not {ml_key_size + key_size} octets")
-        trad_key = cls.from_public_bytes(trad_pub)
+        trad_key = _load(alg, cls.from_public_bytes, trad_pub)
 
         def check_trad(message, signature):
             return len(signature) == sig_size and _call(trad_key.verify, signature, message)
@@ -246,7 +259,7 @@ def _composite(alg: str, pub: bytes):
             point = trad_pub
         else:
             raise ValueError(f"the {alg} key is the wrong length")
-        trad_key = ec.EllipticCurvePublicKey.from_encoded_point(curve(), point)
+        trad_key = _load(alg, ec.EllipticCurvePublicKey.from_encoded_point, curve(), point)
 
         def check_trad(message, signature):
             if not 8 <= len(signature) <= 2 * size + 8:
