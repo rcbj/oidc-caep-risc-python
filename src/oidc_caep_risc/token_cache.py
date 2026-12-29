@@ -43,7 +43,9 @@ AAD_LABEL = "iya-token-cache/v1"
 DEFAULT_IDLE_TIMEOUT_MS = 24 * 60 * 60 * 1000
 DEFAULT_ABSOLUTE_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000
 TOUCH_INTERVAL_SEC = 60
-_CAS_ATTEMPTS = 8
+# A compare-and-set fails only when another writer succeeded, so these loops always progress;
+# the bound is for a store whose compare_and_set never succeeds.
+_CAS_ATTEMPTS = 10_000
 REDACTED = "<redacted>"
 SECRET_FIELDS = frozenset((
     "access_token", "refresh_token", "id_token", "client_secret", "clientSecret",
@@ -73,7 +75,8 @@ def _key_bytes(value, what):
 
 def _secret_name(name):
     lowered = str(name).lower().replace("_", "")
-    return name in SECRET_FIELDS or any(word in lowered for word in ("secret", "password", "privatekey"))
+    return (name in SECRET_FIELDS or any(word in lowered for word in ("secret", "password", "privatekey"))
+            or lowered.endswith(("key", "keypem", "keys")))
 
 
 def redact(value):
@@ -468,6 +471,7 @@ class SealedCache:
             nxt = {"version": (version or 0) + 1, "created_at": now, "last_used_at": now, "slots": slots}
             if self._cas(islot, version, nxt):
                 return
+        raise RuntimeError("the cache index kept changing while it was being written")
 
     def slots_for(self, kind, value):
         """The slots listed under one index name (kind is e.g. "sub", "sid", "email")."""
@@ -488,6 +492,9 @@ class SealedCache:
 
     def __len__(self):
         """How many entries (not index records) the store holds, when it can list its slots."""
+        counter = getattr(self.store, "entry_count", None)
+        if callable(counter):
+            return counter()
         lister = getattr(self.store, "slots", None)
         if callable(lister):
             return sum(1 for slot in lister() if not slot.startswith("i."))
@@ -505,7 +512,17 @@ class MemoryRecordStore:
 
     def __init__(self):
         self._records = {}
+        self._entries = 0
         self._lock = threading.Lock()
+
+    def _put(self, slot, record):
+        if record is None:
+            if self._records.pop(slot, None) is not None and not slot.startswith("i."):
+                self._entries -= 1
+            return
+        if slot not in self._records and not slot.startswith("i."):
+            self._entries += 1
+        self._records[slot] = dict(record)
 
     def get(self, slot):
         with self._lock:
@@ -514,11 +531,11 @@ class MemoryRecordStore:
 
     def set(self, slot, record):
         with self._lock:
-            self._records[slot] = dict(record)
+            self._put(slot, record)
 
     def delete(self, slot):
         with self._lock:
-            self._records.pop(slot, None)
+            self._put(slot, None)
 
     def compare_and_set(self, slot, expected_version, record):
         with self._lock:
@@ -526,15 +543,17 @@ class MemoryRecordStore:
             have = None if now is None else now.get("version")
             if (now is None) != (expected_version is None) or have != expected_version:
                 return False
-            if record is None:
-                self._records.pop(slot, None)
-            else:
-                self._records[slot] = dict(record)
+            self._put(slot, record)
             return True
 
     def slots(self):
         with self._lock:
             return list(self._records)
+
+    def entry_count(self):
+        """How many records are entries rather than index records."""
+        with self._lock:
+            return self._entries
 
     def __len__(self):
         with self._lock:

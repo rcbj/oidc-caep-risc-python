@@ -271,10 +271,10 @@ def test_idle_timeout_and_absolute_lifetime_are_checked_at_read():
     assert cache.get("s") is None, "idle for longer than the idle timeout"
     assert cache.store.rows == {}, "an expired entry and its index listings are deleted"
     cache.set("t", _login())
-    for _ in range(5):
+    for _ in range(4):
         clock.now += 2_400
         assert cache.get("t") is not None
-    clock.now += 2_401
+    clock.now += 1_201
     assert cache.get("t") is None, "older than the absolute lifetime"
 
 
