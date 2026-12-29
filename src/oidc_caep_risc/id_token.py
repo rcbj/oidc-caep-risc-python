@@ -7,11 +7,12 @@ import hmac
 import json
 import time
 
+from . import jose
 from .b64 import b64url_decode, b64url_encode
 from .backchannel import send
 from .discovery import ASYMMETRIC_JWS_ALGS
 from .errors import OidcError
-from .keys import alg_spec, public_key_from_jwk, verify_signature
+from .keys import alg_spec, hmac_jws_key, public_key_from_jwk
 from .sigalgs import key_fits
 
 # typ values that are some other token. An ID token must not carry one (RFC 8725).
@@ -106,9 +107,8 @@ def _candidates(jwks, alg, kid):
 
 def _signature_ok(token, alg, jwks, secret):
     parts = token.split(".")
-    signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
     try:
-        signature = b64url_decode(parts[2], "signature")
+        b64url_decode(parts[2], "signature")
     except Exception as err:
         raise OidcError("signature", f"the ID token is not a compact JWS: {err}", cause=err) from err
     if alg.startswith("HS"):
@@ -121,7 +121,7 @@ def _signature_ok(token, alg, jwks, secret):
                 f"the ID token was refused: the client secret is {len(key)} octets; "
                 f"{alg} needs at least {size} (RFC 7518 section 3.2)",
             )
-        return verify_signature(key, alg, signing_input, signature)
+        return jose.verify_compact(token, hmac_jws_key(key, alg))
     header = _decode_part(token, 0, "header")
     kid = header.get("kid") if isinstance(header.get("kid"), str) else None
     keys = _candidates(jwks, alg, kid)
@@ -132,7 +132,7 @@ def _signature_ok(token, alg, jwks, secret):
             key = public_key_from_jwk(jwk, alg)
         except OidcError:
             continue
-        if verify_signature(key, alg, signing_input, signature):
+        if jose.verify_compact(token, key):
             return True
     return False
 

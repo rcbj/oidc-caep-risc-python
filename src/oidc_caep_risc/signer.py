@@ -16,8 +16,10 @@ Keys load from a PKCS#8 PEM (RSA, EC, Ed25519, Ed448, ML-DSA seed form, SLH-DSA 
 composite RFC 10073) or a private JWK (RSA, EC, OKP, AKP with ``priv``). X25519 and X448 are
 key-agreement keys and are refused. Every failure raises ValueError with the reason.
 
-ML-DSA, ECDSA, EdDSA and RSA are cryptography's; SLH-DSA is pqcrypto's, because cryptography
-has no SLH-DSA. ECDSA signatures in JWS are r || s; ML-DSA and SLH-DSA are pure with an
+RSA, ECDSA (ES256K included) and EdDSA signatures are made by joserfc's model for the alg
+(``standard`` in jose.JWS_PROVIDERS); ML-DSA (cryptography), SLH-DSA (pqcrypto, because
+cryptography has no SLH-DSA) and the composites are made here (``iya``). Key loading (PKCS#8,
+private JWKs, the post-quantum and composite encodings) is this module's in every case. ECDSA signatures in JWS are r || s; ML-DSA and SLH-DSA are pure with an
 empty context; a composite signs M' = Prefix || Label || 0x00 || PH(M) with both halves,
 the ML-DSA half with the Label as its context.
 """
@@ -30,9 +32,11 @@ import json
 import re
 
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, mldsa, padding, rsa, x448, x25519
+from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, mldsa, rsa, x448, x25519
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from pqcrypto.sign import slh_dsa_sha2_128s, slh_dsa_shake_128s
+
+from . import jose
 
 MIN_RSA_BITS = 2048
 
@@ -215,13 +219,20 @@ def _ec_private_der(key: ec.EllipticCurvePrivateKey, crv: str) -> bytes:
 class Signer:
     """One private key bound to one JWS algorithm. ``public_jwk`` is the public JWK (no kid)."""
 
-    def __init__(self, alg: str, public_jwk: dict, sign, private_jwk: dict, algs: tuple, key=None):
+    def __init__(self, alg: str, public_jwk: dict, sign, private_jwk: dict, algs: tuple, key=None, native=None):
         self.alg = alg
         self.public_jwk = public_jwk
         self._sign = sign
         self._private_jwk = private_jwk
         self.algs = algs
         self.key = key  # the cryptography object, where there is one (TLS needs it)
+        self._native = native  # the joserfc key of a standard row (RSA, EC, OKP)
+
+    def native_key(self):
+        """The joserfc key a standard alg is signed with. ValueError for an iya key."""
+        if self._native is None:
+            raise ValueError(f"a {self.alg} key has no joserfc key")
+        return self._native
 
     @property
     def kty(self) -> str:
@@ -237,7 +248,7 @@ class Signer:
         if alg not in self.algs:
             raise ValueError(f"a {_describe(self)} key cannot sign {alg}; it signs {', '.join(self.algs)}")
         public = dict(self.public_jwk)
-        return Signer(alg, public, self._sign, self._private_jwk, self.algs, self.key)
+        return Signer(alg, public, self._sign, self._private_jwk, self.algs, self.key, self._native)
 
     def private_jwk(self) -> dict:
         """The private JWK (AKP ``priv`` is the seed or private key octets)."""
@@ -277,6 +288,16 @@ def composite_message(alg: str, data: bytes) -> bytes:
     return _COMPOSITE_PREFIX + label + b"\x00" + digest
 
 
+def _standard_sign(key):
+    """The sign function of an RSA, EC or EdDSA key: joserfc's model for the chosen alg."""
+    native = jose.import_native_key(key)
+
+    def sign(chosen, data):
+        return jose.jws_model(chosen).sign(data, native)
+
+    return sign, native
+
+
 def _rsa_signer(key: rsa.RSAPrivateKey, alg: str | None) -> Signer:
     bits = key.key_size
     if bits < MIN_RSA_BITS:
@@ -286,14 +307,8 @@ def _rsa_signer(key: rsa.RSAPrivateKey, alg: str | None) -> Signer:
     jwk = {"kty": "RSA", "n": b64u(_unsigned(public.n)), "e": b64u(_unsigned(public.e))}
     private = dict(jwk, d=b64u(_unsigned(numbers.d)), p=b64u(_unsigned(numbers.p)), q=b64u(_unsigned(numbers.q)),
                    dp=b64u(_unsigned(numbers.dmp1)), dq=b64u(_unsigned(numbers.dmq1)), qi=b64u(_unsigned(numbers.iqmp)))
-
-    def sign(chosen, data):
-        digest = _SHA["sha" + chosen[2:]]()
-        if chosen.startswith("PS"):
-            return key.sign(data, padding.PSS(mgf=padding.MGF1(digest), salt_length=digest.digest_size), digest)
-        return key.sign(data, padding.PKCS1v15(), digest)
-
-    return Signer("RS256", jwk, sign, private, RSA_ALGS, key).with_alg(alg)
+    sign, native = _standard_sign(key)
+    return Signer("RS256", jwk, sign, private, RSA_ALGS, key, native).with_alg(alg)
 
 
 def _ec_signer(key: ec.EllipticCurvePrivateKey, alg: str | None) -> Signer:
@@ -304,12 +319,8 @@ def _ec_signer(key: ec.EllipticCurvePrivateKey, alg: str | None) -> Signer:
     public = key.public_key().public_numbers()
     jwk = {"kty": "EC", "crv": crv, "x": b64u(public.x.to_bytes(size, "big")), "y": b64u(public.y.to_bytes(size, "big"))}
     private = dict(jwk, d=b64u(key.private_numbers().private_value.to_bytes(size, "big")))
-
-    def sign(chosen, data):
-        r, s = decode_dss_signature(key.sign(data, ec.ECDSA(_SHA[_ALG_HASH[chosen]]())))
-        return r.to_bytes(size, "big") + s.to_bytes(size, "big")
-
-    return Signer(curve_alg, jwk, sign, private, (curve_alg,), key).with_alg(alg)
+    sign, native = _standard_sign(key)
+    return Signer(curve_alg, jwk, sign, private, (curve_alg,), key, native).with_alg(alg)
 
 
 def _okp_signer(key, alg: str | None) -> Signer:
@@ -318,7 +329,8 @@ def _okp_signer(key, alg: str | None) -> Signer:
     jwk = {"kty": "OKP", "crv": crv, "x": b64u(raw)}
     private = dict(jwk, d=b64u(key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
                                                  serialization.NoEncryption())))
-    return Signer("EdDSA", jwk, lambda _alg, data: key.sign(data), private, ("EdDSA",), key).with_alg(alg)
+    sign, native = _standard_sign(key)
+    return Signer("EdDSA", jwk, sign, private, ("EdDSA",), key, native).with_alg(alg)
 
 
 def _mldsa_signer(alg: str, seed: bytes, wanted: str | None, key=None) -> Signer:

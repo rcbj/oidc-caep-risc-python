@@ -1,12 +1,17 @@
 # SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 # SPDX-License-Identifier: MIT
-"""Verify a Security Event Token. The key comes from the JWKS, never from the token."""
+"""Verify a Security Event Token. The key comes from the JWKS, never from the token.
+
+The header checks below are this receiver's policy; joserfc then parses the token and runs the
+signature (jose.verify_compact), on its own model or on the one this library registered.
+"""
 
 import json
 
 from ..b64 import b64url_decode
 from ..errors import OidcError
-from ..keys import _ALG, public_key_from_jwk, verify_signature
+from .. import jose
+from ..keys import _ALG, public_key_from_jwk
 from ..sigalgs import key_fits
 
 SUPPORTED_JWS_ALGS = tuple(alg for alg, spec in _ALG.items() if spec[2] != "hmac")
@@ -51,12 +56,11 @@ def verify_compact_jws(token, keys):
         suffix = f" with kid {kid}" if kid else ""
         raise OidcError("signature", f"the transmitter publishes no {spec[0]} signing key{suffix} for {alg}")
     try:
-        signature = b64url_decode(parts[2], "signature")
+        b64url_decode(parts[2], "signature")
     except Exception as err:
         raise OidcError("signature", "the SET's signature is not base64url", cause=err) from err
-    data = f"{parts[0]}.{parts[1]}".encode("ascii")
     for jwk in candidates:
         key = public_key_from_jwk(jwk, alg)
-        if verify_signature(key, alg, data, signature):
+        if jose.verify_compact(token, key):
             return {"header": header, "payload": payload}
     raise OidcError("signature", "the SET's signature does not verify against the transmitter's keys")
