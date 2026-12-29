@@ -17,14 +17,68 @@ from .session_index import MemorySessionIndex
 
 _POLL_METHOD = "urn:ietf:rfc:8936"
 # How long a SET whose cached tokens could not be removed (a key service or a store that is
-# down) is left unacknowledged, so the transmitter delivers it again, before it is given up:
-# measured from its first failure. SignalsReceiver(token_removal_retry_sec=...) changes it.
+# down) is left unacknowledged, so the transmitter delivers it again: measured from the SET's
+# first failure, until the whole SET is handled. Past it the SET is refused and the removal is
+# retried locally. SignalsReceiver(token_removal_retry_sec=...) changes it.
 TOKEN_REMOVAL_RETRY_SEC = 15 * 60
 _REMOVALS_REMEMBERED = 1000
 
 
 class _TokenRemovalPending(Exception):
     """Removing a SET's cached tokens failed; the SET is neither acknowledged nor reported."""
+
+
+# The removals that kept failing past the bound: their SET is refused, and each is kept on a
+# bounded list in this process and tried again at the start of every poll until it succeeds or
+# its deadline (the absolute lifetime of what it removes) passes.
+LOCAL_RETRIES_MAX = 10_000
+LOCAL_RETRY_DEFAULT_SEC = 30 * 24 * 3600
+
+
+class _RemovalRefused(Exception):
+    """Removing what a SET ends kept failing past the bound: the SET is refused (setErrs), and
+    each removal that failed is retried locally."""
+
+
+class _LocalRetries:
+    """A bounded list of (event type, subject, removal, deadline), oldest first."""
+
+    def __init__(self, log, limit=LOCAL_RETRIES_MAX):
+        self._items = []
+        self._log = log
+        self._limit = limit
+        self._lock = threading.Lock()
+
+    def __len__(self):
+        with self._lock:
+            return len(self._items)
+
+    def add(self, event_type, subject, remove, until):
+        with self._lock:
+            if len(self._items) >= self._limit:
+                dropped = self._items.pop(0)
+                self._log.error(f"ssf: the local retry list holds {self._limit} removals; dropped the oldest, for {dropped[0]}")
+            self._items.append((event_type, subject, remove, until))
+
+    def run(self, now):
+        """Tries each one once; keeps those that fail again until their deadline."""
+        with self._lock:
+            items, self._items = self._items, []
+        kept = []
+        for item in items:
+            event_type, _subject, remove, until = item
+            try:
+                remove()
+            except Exception as err:
+                if now < until:
+                    kept.append(item)
+                else:
+                    self._log.error(f"ssf: a local retry of a removal for {event_type} reached its deadline and was dropped ({type(err).__name__})")
+        with self._lock:
+            self._items = kept + self._items
+            while len(self._items) > self._limit:
+                dropped = self._items.pop(0)
+                self._log.error(f"ssf: the local retry list holds {self._limit} removals; dropped the oldest, for {dropped[0]}")
 
 
 class _Logger:
@@ -95,6 +149,8 @@ class SignalsReceiver:
         self._errs = {}
         self._removal_failed_at = {}  # jti -> when removing its tokens first failed; the poll thread only
         self._removal_retry_sec = float(token_removal_retry_sec)
+        self._retries = _LocalRetries(self._log)
+        self._refused_removals = 0  # in the SET being handled; the poll thread only
         self._handlers = {}
         self._on_error = on_error
         self._added = set()
@@ -356,6 +412,7 @@ class SignalsReceiver:
             body["ack"] = ack
         if set_errs:
             body["setErrs"] = set_errs
+        self._retries.run(time.time())
         answer = self._call("POST", url, body)
         if answer["status"] != 200:
             self._ack = list(ack) + self._ack
@@ -366,14 +423,20 @@ class SignalsReceiver:
         if not isinstance(sets, dict):
             sets = {}
         for jti, token in sets.items():
+            self._refused_removals = 0
             try:
                 self._handle(jti, token)
+                if self._refused_removals:
+                    raise _RemovalRefused(
+                        f"{self._refused_removals} removal(s) of the cached state it ends kept failing; retried locally")
+                self._removal_failed_at.pop(jti, None)
                 self._ack.append(jti)
                 self._count(add_sets_accepted=1)
             except _TokenRemovalPending as err:
                 # Neither acknowledged nor reported: the transmitter delivers it again.
                 self._log.warn(f"ssf: SET {jti} is left unacknowledged, to be delivered again: {err}")
             except Exception as err:
+                self._removal_failed_at.pop(jti, None)
                 self._count(add_sets_refused=1)
                 description = str(err)
                 self._log.warn(f"ssf: SET {jti} refused: {description}")
@@ -433,7 +496,7 @@ class SignalsReceiver:
                         # The cached tokens go first: when that fails the session stays in the
                         # index, so the SET delivered again finds it and ends it again.
                         if self._rp is not None:
-                            self._removing(jti, event_type, lambda local_id=local_id: self._rp.forget_session(local_id))
+                            self._removing(jti, event_type, subject, lambda local_id=local_id: self._rp.forget_session(local_id))
                         with self._added_lock:
                             gone = self._index.remove(local_id)
                             if gone is not None:
@@ -449,31 +512,39 @@ class SignalsReceiver:
                 except Exception as err:
                     self._log.error(f"ssf: a handler for {event_type} threw (SET {jti} is still acknowledged): {err}")
 
-    def _removing(self, jti, event_type, remove):
+    def _removing(self, jti, event_type, subject, remove):
         """Runs one removal of cached tokens. A failure (a store or key service that is down)
         leaves the SET unacknowledged (_TokenRemovalPending), so it is delivered and tried again,
-        until token_removal_retry_sec have passed since its first failure; then it is logged at
-        error level and given up, and the SET is acknowledged."""
+        until token_removal_retry_sec have passed since the SET's first failure. Past that the
+        failure is logged at error level, the removal goes on the local retry list, the rest of
+        the SET is handled, and the SET is refused."""
         try:
-            done = remove()
+            return remove()
         except Exception as err:
             now = time.time()
-            first = self._removal_failed_at.get(jti, now)
-            if jti is not None and now - first < self._removal_retry_sec:
+            first = now
+            if jti is not None:
                 if jti not in self._removal_failed_at:
                     while len(self._removal_failed_at) >= _REMOVALS_REMEMBERED:
                         self._removal_failed_at.pop(next(iter(self._removal_failed_at)))
                     self._removal_failed_at[jti] = now
+                first = self._removal_failed_at[jti]
+            if jti is not None and now - first < self._removal_retry_sec:
                 raise _TokenRemovalPending(
                     f"removing cached tokens for {event_type} failed ({type(err).__name__}); it is tried again"
                 ) from err
-            self._removal_failed_at.pop(jti, None)
             self._log.error(
-                f"ssf: gave up removing cached tokens for SET {jti} ({event_type}) after "
-                f"{int(now - first)} s of failures ({type(err).__name__})"
+                f"ssf: removing cached tokens for SET {jti} ({event_type}) has failed for {int(now - first)} s "
+                f"({type(err).__name__}: {err}); the SET is refused and the removal is retried locally"
             )
+            self._retries.add(event_type, subject, remove, now + self._retry_lifetime())
+            self._refused_removals += 1
             return None
-        return done
+
+    def _retry_lifetime(self):
+        cache = getattr(self._rp, "sessions", None)
+        absolute = getattr(cache, "_absolute", 0) or 0
+        return absolute if absolute > 0 else LOCAL_RETRY_DEFAULT_SEC
 
     def _remove_tokens(self, event_type, subject, jti=None):
         """Removes the subject's entries from the relying party's cache, through its store."""
@@ -481,11 +552,10 @@ class SignalsReceiver:
         revoke = getattr(cache, "revoke", None)
         if not callable(revoke):
             return 0
-        removed = self._removing(jti, event_type, lambda: revoke(
+        removed = self._removing(jti, event_type, subject, lambda: revoke(
             person=subject.get("person"), email=subject.get("email"), idp_session=subject.get("idpSession"),
             session_only=event_type == EVENT["sessionRevoked"] and bool(subject.get("idpSession")),
         ))
-        self._removal_failed_at.pop(jti, None)
         return removed or 0
 
     def _sessions_for(self, event_type, subject):

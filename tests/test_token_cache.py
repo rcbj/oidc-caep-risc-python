@@ -741,21 +741,23 @@ def test_a_failed_token_removal_leaves_the_set_unacknowledged_and_it_is_tried_ag
     assert jti in stub["acked"]
 
 
-def test_a_token_removal_that_keeps_failing_is_given_up_after_a_time_bound(signals, monkeypatch):
-    import time as real_time
+class _ShiftedClock:
+    def __init__(self):
+        import time as real_time
+        self._real = real_time
+        self.offset = 0.0
 
+    def time(self):
+        return self._real.time() + self.offset
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def test_a_token_removal_that_keeps_failing_is_refused_after_a_time_bound(signals, monkeypatch):
     from oidc_caep_risc.ssf import receiver as receiver_module
 
-    class _Clock:
-        offset = 0.0
-
-        def time(self):
-            return real_time.time() + self.offset
-
-        def __getattr__(self, name):
-            return getattr(real_time, name)
-
-    clock = _Clock()
+    clock = _ShiftedClock()
     monkeypatch.setattr(receiver_module, "time", clock)
     stub, rp_a = signals["stub"], signals["a"]
     errors = []
@@ -766,14 +768,75 @@ def test_a_token_removal_that_keeps_failing_is_given_up_after_a_time_bound(signa
 
     rp_a.sessions.revoke = down
     jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub))
-    for _ in range(10):  # many polls within the bound: still not given up
+    for _ in range(10):  # many polls within the bound: still neither acknowledged nor refused
         signals["receiver"].poll_once()
-    assert jti not in stub["acked"]
+    assert jti not in stub["acked"] and jti not in stub["errs"]
     clock.offset = receiver_module.TOKEN_REMOVAL_RETRY_SEC + 1
-    signals["receiver"].poll_once()  # given up, acknowledged on the next poll
+    signals["receiver"].poll_once()  # refused, reported on the next poll
     signals["receiver"].poll_once()
-    assert jti in stub["acked"]
-    assert any(jti in line and EVENT["accountDisabled"] in line for line in errors)
+    assert jti in stub["errs"] and jti not in stub["acked"]
+    assert len(signals["receiver"]._retries) == 1
+    assert any(jti in line and EVENT["accountDisabled"] in line and "ConnectionError" in line for line in errors)
+
+
+def test_a_removal_refused_while_a_key_was_away_is_applied_when_the_key_comes_back(signals):
+    stub, rp_a, rp_b = signals["stub"], signals["a"], signals["b"]
+    _seed(rp_b)
+    signals["receiver"]._removal_retry_sec = 0
+    real = rp_a.sessions.revoke
+    away = {"on": True}
+
+    def revoke(**kwargs):
+        if away["on"]:
+            raise token_cache.KeyUnavailableError("the key is away")
+        return real(**kwargs)
+
+    rp_a.sessions.revoke = revoke
+    jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub))
+    signals["receiver"].poll_once()
+    signals["receiver"].poll_once()
+    assert jti in stub["errs"]
+    assert _left(rp_b) == {"alice-1", "alice-2", "bob-1"}
+    signals["receiver"].poll_once()  # still away: kept on the list
+    assert len(signals["receiver"]._retries) == 1
+    away["on"] = False
+    signals["receiver"].poll_once()
+    assert _left(rp_b) == {"bob-1"}
+    assert len(signals["receiver"]._retries) == 0
+
+
+def test_the_time_bound_runs_from_the_sets_first_failure_not_each_sessions(monkeypatch):
+    from test_ssf import _session
+
+    from oidc_caep_risc.ssf import receiver as receiver_module
+
+    clock = _ShiftedClock()
+    monkeypatch.setattr(receiver_module, "time", clock)
+    stub = _start_transmitter()
+    stub["state"]["dpop"] = True
+    try:
+        rp = _rp(store=_CasStore(), provider=_static(), metadata=_metadata(stub["url"], dpop=True))
+        receiver = SignalsReceiver(transmitter=stub["url"], relying_party=rp, remove_tokens_on=[],
+                                   on_end_sessions=lambda ids, event: None, poll_interval_ms=60_000, log=_Quiet())
+        receiver.start()
+        receiver.stop()
+        receiver.track(_session("alice-1", "alice", "IDP-A1"))
+        receiver.track(_session("alice-2", "alice", "IDP-A2"))
+
+        def down(_local_id):
+            raise ConnectionError("the store is down")
+
+        rp.forget_session = down
+        jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub))
+        receiver.poll_once()
+        assert jti not in stub["errs"]
+        clock.offset = receiver_module.TOKEN_REMOVAL_RETRY_SEC + 1
+        receiver.poll_once()  # both sessions are past the SET's bound: refused
+        receiver.poll_once()
+        assert jti in stub["errs"] and jti not in stub["acked"]
+        assert len(receiver._retries) == 2
+    finally:
+        stub["close"]()
 
 
 def test_invalid_grant_removes_the_entry_only_while_it_holds_the_version_read():
@@ -920,6 +983,7 @@ def test_a_failed_forget_while_ending_sessions_leaves_the_set_to_be_delivered_ag
         assert rp.session("alice-1") is None
         receiver.poll_once()
         assert jti in stub["acked"]
+        assert ended == [["alice-1"], ["alice-1"]], "ended on each delivery"
     finally:
         stub["close"]()
 
@@ -972,5 +1036,26 @@ def test_invalid_grant_whose_re_read_finds_nothing_removes_nothing():
 
     rp.refresh = refused
     with pytest.raises(OidcError):
+        rp.access_token_for("s")
+    assert rp.sessions.store.get(rp.sessions.slot("s")) is not None
+
+
+def test_invalid_grant_whose_re_read_cannot_open_the_entry_says_so():
+    rp = _rp()
+    _expiring_session(rp, "s")
+    real = rp.sessions.read
+    reads = []
+
+    def unreadable_second_time(key, touch=True):
+        reads.append(key)
+        return real(key, touch) if len(reads) == 1 else (None, 7)
+
+    rp.sessions.read = unreadable_second_time
+
+    def refused(refresh_token, previous=None):
+        raise OidcError("protocol", "invalid_grant", oauth_error="invalid_grant")
+
+    rp.refresh = refused
+    with pytest.raises(OidcError, match="could not be read again"):
         rp.access_token_for("s")
     assert rp.sessions.store.get(rp.sessions.slot("s")) is not None

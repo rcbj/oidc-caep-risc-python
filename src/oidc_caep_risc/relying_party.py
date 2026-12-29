@@ -430,11 +430,14 @@ class RelyingParty:
                     ) from err
                 # By compare-and-set on the version just read; nothing is removed when that read
                 # found nothing (or nothing this process can open).
-                if current is not None and current_version is not None:
+                removed = current is not None and current_version is not None
+                if removed:
                     self._forget_held(session_id, current_version)
                 raise OidcError(
                     "protocol",
-                    "the session's tokens could not be refreshed, and the session was removed: " + _safe(err, sent),
+                    ("the session's tokens could not be refreshed, and the session was removed: " if removed else
+                     "the session's tokens could not be refreshed, and its entry could not be read again: ")
+                    + _safe(err, sent),
                     cause=err,
                     oauth_error=err.oauth_error,
                 ) from err
