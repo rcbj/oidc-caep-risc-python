@@ -385,8 +385,9 @@ class RelyingParty:
         """A valid access token for a session: {access_token, token_type, expires_at}.
 
         The cached one while it has more than 30 seconds left; otherwise one obtained with the
-        refresh token (with a DPoP proof when DPoP is in use), and the cache is updated. A failed
-        refresh, or no refresh token, removes the entry and raises OidcError.
+        refresh token (with a DPoP proof when DPoP is in use), and the cache is updated. An
+        invalid_grant answer, or no refresh token, removes the entry and raises OidcError; any
+        other failed refresh (a network error, a 5xx) keeps the entry and raises.
 
         One refresh per session at a time in this process; callers that arrive meanwhile wait
         and get its result. The write-back is a compare-and-set against the entry that was read:
@@ -407,13 +408,30 @@ class RelyingParty:
             try:
                 refreshed = self.refresh(sent, previous=login)
             except OidcError as err:
-                if err.oauth_error == "invalid_grant":
-                    current, version = self.sessions.read(session_id)
-                    if current and current.get("refresh_token") != sent and _fresh(current):
+                if err.oauth_error != "invalid_grant":
+                    # A network failure, a 5xx or another refusal says nothing about the refresh
+                    # token: the session is kept, and the caller may try again.
+                    raise OidcError(
+                        "protocol",
+                        "the session's tokens could not be refreshed; the session is kept: " + _safe(err, sent),
+                        cause=err,
+                        oauth_error=err.oauth_error,
+                    ) from err
+                current, current_version = self.sessions.read(session_id)
+                if current is not None and current.get("refresh_token") != sent:
+                    # Another process rotated the tokens: theirs are kept.
+                    if _fresh(current):
                         return _token_view(current)
-                # By compare-and-set on the version just read: a rotation another process
-                # writes after that read is kept, not removed with the failed one.
-                self._forget_held(session_id, version)
+                    raise OidcError(
+                        "protocol",
+                        "the session's tokens were rotated by another process meanwhile; try again",
+                        cause=err,
+                        oauth_error=err.oauth_error,
+                    ) from err
+                # By compare-and-set on the version just read; nothing is removed when that read
+                # found nothing (or nothing this process can open).
+                if current is not None and current_version is not None:
+                    self._forget_held(session_id, current_version)
                 raise OidcError(
                     "protocol",
                     "the session's tokens could not be refreshed, and the session was removed: " + _safe(err, sent),

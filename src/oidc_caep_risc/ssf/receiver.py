@@ -16,9 +16,10 @@ from .jws import verify_compact_jws
 from .session_index import MemorySessionIndex
 
 _POLL_METHOD = "urn:ietf:rfc:8936"
-# How many polls a SET whose cached tokens could not be removed (a key service or a store that
-# is down) is left unacknowledged, so the transmitter delivers it again, before it is given up.
-TOKEN_REMOVAL_ATTEMPTS = 5
+# How long a SET whose cached tokens could not be removed (a key service or a store that is
+# down) is left unacknowledged, so the transmitter delivers it again, before it is given up:
+# measured from its first failure. SignalsReceiver(token_removal_retry_sec=...) changes it.
+TOKEN_REMOVAL_RETRY_SEC = 15 * 60
 _REMOVALS_REMEMBERED = 1000
 
 
@@ -43,7 +44,7 @@ class SignalsReceiver:
     def __init__(self, transmitter, on_end_sessions, tls=None, headers=None, events_requested=None,
                  end_on=None, session_index=None, description=None, poll_interval_ms=5000, max_events=50, log=None,
                  relying_party=None, scope="ssf.manage", on_error=None, add_subjects=True,
-                 remove_tokens_on=None):
+                 remove_tokens_on=None, token_removal_retry_sec=TOKEN_REMOVAL_RETRY_SEC):
         """relying_party: the RelyingParty whose client-credentials token (scope) authorizes every
         call to the transmitter. A DPoP-bound token goes with a DPoP proof on each call, and the
         sessions an event ends are also removed from that client's session token cache. Without
@@ -92,7 +93,8 @@ class SignalsReceiver:
         self._running = False
         self._ack = []
         self._errs = {}
-        self._removal_attempts = {}  # jti -> failed token removals so far; the poll thread only
+        self._removal_failed_at = {}  # jti -> when removing its tokens first failed; the poll thread only
+        self._removal_retry_sec = float(token_removal_retry_sec)
         self._handlers = {}
         self._on_error = on_error
         self._added = set()
@@ -428,6 +430,10 @@ class SignalsReceiver:
                 if event["ended"]:
                     self._count(add_sessions_ended=len(sessions))
                     for local_id in sessions:
+                        # The cached tokens go first: when that fails the session stays in the
+                        # index, so the SET delivered again finds it and ends it again.
+                        if self._rp is not None:
+                            self._removing(jti, event_type, lambda local_id=local_id: self._rp.forget_session(local_id))
                         with self._added_lock:
                             gone = self._index.remove(local_id)
                             if gone is not None:
@@ -435,8 +441,6 @@ class SignalsReceiver:
                                     self._subject_gone(gone)
                                 except Exception as err:
                                     self._note(f"ssf: Remove Subject failed: {err}")
-                        if self._rp is not None:
-                            self._rp.forget_session(local_id)
             if self._rp is not None and event_type in self._remove_on:
                 event["tokens_removed"] = self._remove_tokens(event_type, subject, jti)
             for handler in list(self._handlers.get(event_type, [])) + list(self._handlers.get("*", [])):
@@ -445,36 +449,44 @@ class SignalsReceiver:
                 except Exception as err:
                     self._log.error(f"ssf: a handler for {event_type} threw (SET {jti} is still acknowledged): {err}")
 
-    def _remove_tokens(self, event_type, subject, jti=None):
-        """Removes the subject's entries from the relying party's cache, through its store.
+    def _removing(self, jti, event_type, remove):
+        """Runs one removal of cached tokens. A failure (a store or key service that is down)
+        leaves the SET unacknowledged (_TokenRemovalPending), so it is delivered and tried again,
+        until token_removal_retry_sec have passed since its first failure; then it is logged at
+        error level and given up, and the SET is acknowledged."""
+        try:
+            done = remove()
+        except Exception as err:
+            now = time.time()
+            first = self._removal_failed_at.get(jti, now)
+            if jti is not None and now - first < self._removal_retry_sec:
+                if jti not in self._removal_failed_at:
+                    while len(self._removal_failed_at) >= _REMOVALS_REMEMBERED:
+                        self._removal_failed_at.pop(next(iter(self._removal_failed_at)))
+                    self._removal_failed_at[jti] = now
+                raise _TokenRemovalPending(
+                    f"removing cached tokens for {event_type} failed ({type(err).__name__}); it is tried again"
+                ) from err
+            self._removal_failed_at.pop(jti, None)
+            self._log.error(
+                f"ssf: gave up removing cached tokens for SET {jti} ({event_type}) after "
+                f"{int(now - first)} s of failures ({type(err).__name__})"
+            )
+            return None
+        return done
 
-        A failure leaves the SET unacknowledged (_TokenRemovalPending), so it is delivered and
-        tried again, up to TOKEN_REMOVAL_ATTEMPTS polls; after that it is logged and given up.
-        """
+    def _remove_tokens(self, event_type, subject, jti=None):
+        """Removes the subject's entries from the relying party's cache, through its store."""
         cache = getattr(self._rp, "sessions", None)
         revoke = getattr(cache, "revoke", None)
         if not callable(revoke):
             return 0
-        try:
-            removed = revoke(
-                person=subject.get("person"), email=subject.get("email"), idp_session=subject.get("idpSession"),
-                session_only=event_type == EVENT["sessionRevoked"] and bool(subject.get("idpSession")),
-            )
-        except Exception as err:
-            attempts = self._removal_attempts.pop(jti, 0) + 1
-            if jti is not None and attempts < TOKEN_REMOVAL_ATTEMPTS:
-                while len(self._removal_attempts) >= _REMOVALS_REMEMBERED:
-                    self._removal_attempts.pop(next(iter(self._removal_attempts)))
-                self._removal_attempts[jti] = attempts
-                raise _TokenRemovalPending(
-                    f"removing cached tokens for {event_type} failed ({type(err).__name__}), attempt {attempts}"
-                ) from err
-            self._log.error(
-                f"ssf: removing cached tokens for {event_type} failed {attempts} time(s) ({type(err).__name__}); giving up"
-            )
-            return 0
-        self._removal_attempts.pop(jti, None)
-        return removed
+        removed = self._removing(jti, event_type, lambda: revoke(
+            person=subject.get("person"), email=subject.get("email"), idp_session=subject.get("idpSession"),
+            session_only=event_type == EVENT["sessionRevoked"] and bool(subject.get("idpSession")),
+        ))
+        self._removal_failed_at.pop(jti, None)
+        return removed or 0
 
     def _sessions_for(self, event_type, subject):
         if event_type in (EVENT["verification"], EVENT["streamUpdated"]):

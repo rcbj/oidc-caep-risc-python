@@ -404,16 +404,20 @@ class SealedCache:
 
     # -- the backing store, record by record ----------------------------------------------
 
-    def _read_slot(self, slot):
+    def _read_slot(self, slot, miss_raises=False):
         """(body, version), or (None, None) for no entry.
 
         A broken record is deleted. A record under an unknown key id is kept and read as
-        (None, its version), so a write that means to replace it can, by compare-and-set.
+        (None, its version), so a write that means to replace it can, by compare-and-set; with
+        miss_raises it raises KeyUnavailableError instead. The store is read once, so what is
+        judged is what is returned.
         """
         record = self.store.get(slot)
         if record is None:
             return None, None
         status, body = _open(self._provider, self._namespace, slot, record)
+        if status == MISS and miss_raises:
+            raise KeyUnavailableError("an index record is sealed under a key this process does not hold")
         if status == MISS:
             version = record.get("version")
             return None, (version if isinstance(version, int) and not isinstance(version, bool) else None)
@@ -425,10 +429,7 @@ class SealedCache:
     def _read_index(self, islot):
         """(body, version) of an index record, or (None, None). A record under an unknown key id
         raises KeyUnavailableError: it is never read as empty, and never overwritten."""
-        record = self.store.get(islot)
-        if record is not None and _open(self._provider, self._namespace, islot, record)[0] == MISS:
-            raise KeyUnavailableError("an index record is sealed under a key this process does not hold")
-        return self._read_slot(islot)
+        return self._read_slot(islot, miss_raises=True)
 
     def _drop_broken(self, slot, record):
         """A record that does not open is removed, unless something replaced it meanwhile."""
@@ -597,9 +598,15 @@ class SealedCache:
             self._edit_index(index_slot(self._provider, kind, value), add=slot)
 
     def _unlist(self, slot, entry, keep=()):
+        """Removes the slot from its listings. A listing under a key this process does not hold
+        is left as it is (logged): the entry is already gone, and a look-up that finds the stale
+        listing drops it. An add or a read under such a key still raises."""
         for name in self._names(entry):
             if name not in keep:
-                self._edit_index(index_slot(self._provider, *name), remove=slot, name=name)
+                try:
+                    self._edit_index(index_slot(self._provider, *name), remove=slot, name=name)
+                except KeyUnavailableError:
+                    _log.warning("a stale index listing was left: it is sealed under a key this process does not hold")
 
     def _still_named(self, slot, name):
         """Whether the slot now holds an entry listed under name: a write that raced a removal."""

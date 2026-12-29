@@ -695,12 +695,24 @@ def test_an_entry_is_listed_before_it_is_written():
 
 
 @pytest.mark.parametrize("event", ["accountDisabled", "credentialCompromise", "sessionsRevoked", "accountPurged"])
-def test_an_account_wide_event_naming_one_session_removes_every_entry_of_the_user(signals, event):
-    stub, rp_b = signals["stub"], signals["b"]
-    _seed(rp_b)
-    _deliver(stub, EVENT[event], {"format": "complex", "user": _alice(stub), "session": {"format": "opaque", "id": "IDP-A1"}})
-    signals["receiver"].poll_once()
-    assert _left(rp_b) == {"bob-1"}
+def test_an_account_wide_event_naming_one_session_ends_every_session_of_the_user(event):
+    from test_ssf import _session
+
+    stub = _start_transmitter()
+    try:
+        ended = []
+        receiver = SignalsReceiver(transmitter=stub["url"], on_end_sessions=lambda ids, event: ended.append(sorted(ids)),
+                                   poll_interval_ms=60_000, log=_Quiet())
+        receiver.start()
+        receiver.stop()
+        receiver.track(_session("alice-1", "alice", "IDP-A1"))
+        receiver.track(_session("alice-2", "alice", "IDP-A2"))
+        receiver.track(_session("bob-1", "bob", "IDP-B1"))
+        _deliver(stub, EVENT[event], {"format": "complex", "user": _alice(stub), "session": {"format": "opaque", "id": "IDP-A1"}})
+        receiver.poll_once()
+        assert ended == [["alice-1", "alice-2"]]
+    finally:
+        stub["close"]()
 
 
 def test_a_failed_token_removal_leaves_the_set_unacknowledged_and_it_is_tried_again(signals):
@@ -726,19 +738,39 @@ def test_a_failed_token_removal_leaves_the_set_unacknowledged_and_it_is_tried_ag
     assert jti in stub["acked"]
 
 
-def test_a_token_removal_that_keeps_failing_is_given_up_after_a_bound(signals):
-    from oidc_caep_risc.ssf.receiver import TOKEN_REMOVAL_ATTEMPTS
+def test_a_token_removal_that_keeps_failing_is_given_up_after_a_time_bound(signals, monkeypatch):
+    import time as real_time
 
+    from oidc_caep_risc.ssf import receiver as receiver_module
+
+    class _Clock:
+        offset = 0.0
+
+        def time(self):
+            return real_time.time() + self.offset
+
+        def __getattr__(self, name):
+            return getattr(real_time, name)
+
+    clock = _Clock()
+    monkeypatch.setattr(receiver_module, "time", clock)
     stub, rp_a = signals["stub"], signals["a"]
+    errors = []
+    signals["receiver"]._log.error = errors.append
 
     def down(**_kwargs):
         raise ConnectionError("the store is down")
 
     rp_a.sessions.revoke = down
     jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub))
-    for _ in range(TOKEN_REMOVAL_ATTEMPTS + 1):
+    for _ in range(10):  # many polls within the bound: still not given up
         signals["receiver"].poll_once()
+    assert jti not in stub["acked"]
+    clock.offset = receiver_module.TOKEN_REMOVAL_RETRY_SEC + 1
+    signals["receiver"].poll_once()  # given up, acknowledged on the next poll
+    signals["receiver"].poll_once()
     assert jti in stub["acked"]
+    assert any(jti in line and EVENT["accountDisabled"] in line for line in errors)
 
 
 def test_invalid_grant_removes_the_entry_only_while_it_holds_the_version_read():
@@ -807,3 +839,135 @@ def test_a_write_that_keeps_losing_gives_up_after_a_small_bound():
 
     with pytest.raises(token_cache.CacheContentionError):
         SessionTokenCache(_Losing(), cache_key_provider=_static()).set("s", _login())
+
+
+# -- the third review -------------------------------------------------------------------------
+
+
+def _names_of(entry):
+    return [("sub", entry.get("p"))]
+
+
+def test_an_index_record_is_read_once_so_what_is_judged_is_what_is_used():
+    class _Counting(token_cache.MemoryRecordStore):
+        reads = {}
+
+        def get(self, slot):
+            type(self).reads[slot] = type(self).reads.get(slot, 0) + 1
+            return super().get(slot)
+
+    store = _Counting()
+    cache = token_cache.SealedCache(store, key_provider=token_cache.StaticCacheKeyProvider({"k1": KEY_1}, "k1", INDEX),
+                                    namespace="t", index=_names_of)
+    cache.set("s", {"p": "x"})
+    islot = token_cache.index_slot(cache._provider, "sub", "x")
+    _Counting.reads.clear()
+    cache.slots_for("sub", "x")
+    assert _Counting.reads.get(islot) == 1
+
+
+def test_removing_an_entry_whose_listing_is_under_an_unknown_key_succeeds():
+    store = token_cache.MemoryRecordStore()
+    old = token_cache.StaticCacheKeyProvider({"k1": KEY_1}, "k1", INDEX)
+    both = token_cache.StaticCacheKeyProvider({"k1": KEY_1, "k2": KEY_2}, "k2", INDEX)
+    new = token_cache.StaticCacheKeyProvider({"k2": KEY_2}, "k2", INDEX)
+    a = token_cache.SealedCache(store, key_provider=old, namespace="t", index=_names_of)
+    a.set("s", {"p": "x"})  # the entry and its listing under k1
+    b = token_cache.SealedCache(store, key_provider=both, namespace="t", index=_names_of)
+    _entry, version = b.read("s", touch=False)
+    assert b.replace("s", version, {"p": "x", "n": 1})  # the entry now under k2, its listing still k1
+    c = token_cache.SealedCache(store, key_provider=new, namespace="t", index=_names_of)
+    c.delete("s")  # a sign-out during the rotation
+    assert store.get(c.slot("s")) is None
+    with pytest.raises(token_cache.KeyUnavailableError):
+        c.set("t", {"p": "x"})  # an add still refuses
+
+
+def test_a_failed_forget_while_ending_sessions_leaves_the_set_to_be_delivered_again():
+    from test_ssf import _session
+
+    stub = _start_transmitter()
+    stub["state"]["dpop"] = True
+    try:
+        rp = _rp(store=_CasStore(), provider=_static(), metadata=_metadata(stub["url"], dpop=True))
+        ended = []
+        receiver = SignalsReceiver(transmitter=stub["url"], relying_party=rp, remove_tokens_on=[],
+                                   on_end_sessions=lambda ids, event: ended.append(sorted(ids)),
+                                   poll_interval_ms=60_000, log=_Quiet())
+        receiver.start()
+        receiver.stop()
+        receiver.track(_session("alice-1", "alice", "IDP-A1"))
+        rp.remember_session("alice-1", _login("urn:uuid:alice", "IDP-A1"))
+        real = rp.forget_session
+        calls = []
+
+        def flaky(local_id):
+            calls.append(local_id)
+            if len(calls) == 1:
+                raise token_cache.KeyUnavailableError("a key is unavailable")
+            return real(local_id)
+
+        rp.forget_session = flaky
+        jti = _deliver(stub, EVENT["sessionRevoked"], {"format": "complex", "user": _alice(stub),
+                                                       "session": {"format": "opaque", "id": "IDP-A1"}})
+        receiver.poll_once()
+        assert jti not in stub["acked"] and jti not in stub["errs"], "neither acknowledged nor reported"
+        assert rp.session("alice-1") is not None
+        receiver.poll_once()  # delivered again: the session is ended again and its tokens go
+        assert rp.session("alice-1") is None
+        receiver.poll_once()
+        assert jti in stub["acked"]
+    finally:
+        stub["close"]()
+
+
+def _expiring(rp, session_id, token="AT-1"):
+    rp.remember_session(session_id, _login(token=token, expires_in=5))
+
+
+def test_a_refresh_that_fails_for_another_reason_keeps_the_session():
+    rp = _rp()
+    _expiring(rp, "s")
+
+    def broken(refresh_token, previous=None):
+        raise OidcError("protocol", "the token endpoint answered 503")
+
+    rp.refresh = broken
+    with pytest.raises(OidcError, match="kept"):
+        rp.access_token_for("s")
+    assert rp.session("s") is not None
+
+
+def test_invalid_grant_after_another_process_rotated_keeps_its_tokens_even_when_they_are_old():
+    rp = _rp()
+    _expiring(rp, "s")
+
+    def rotated_elsewhere(refresh_token, previous=None):
+        rp.remember_session("s", _login(token="AT-other", refresh="RT-other", expires_in=5))
+        raise OidcError("protocol", "invalid_grant", oauth_error="invalid_grant")
+
+    rp.refresh = rotated_elsewhere
+    with pytest.raises(OidcError, match="rotated"):
+        rp.access_token_for("s")
+    assert rp.session("s")["access_token"] == "AT-other"
+
+
+def test_invalid_grant_whose_re_read_finds_nothing_removes_nothing():
+    rp = _rp()
+    _expiring(rp, "s")
+    real = rp.sessions.read
+    reads = []
+
+    def missing_second_time(key, touch=True):
+        reads.append(key)
+        return real(key, touch) if len(reads) == 1 else (None, None)
+
+    rp.sessions.read = missing_second_time
+
+    def refused(refresh_token, previous=None):
+        raise OidcError("protocol", "invalid_grant", oauth_error="invalid_grant")
+
+    rp.refresh = refused
+    with pytest.raises(OidcError):
+        rp.access_token_for("s")
+    assert rp.sessions.store.get(rp.sessions.slot("s")) is not None
