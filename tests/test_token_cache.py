@@ -805,7 +805,9 @@ def test_a_removal_refused_while_a_key_was_away_is_applied_when_the_key_comes_ba
     rp_b.remember_session("alice-3", _login("urn:uuid:alice", "IDP-A3", "AT-a3", email="alice@example.com"))
     away["on"] = False
     signals["receiver"].poll_once()
-    assert _left(rp_b) == {"alice-3", "bob-1"}, "only what was signed in by the SET's iat plus the tolerance"
+    assert _left(rp_b) == {"bob-1"}
+    assert rp_b.session("alice-4") is None, "within the tolerance: ended"
+    assert rp_b.session("alice-3") is not None, "a later sign-in is kept"
     assert len(signals["receiver"]._retries) == 0
 
 
@@ -831,6 +833,7 @@ def test_the_time_bound_runs_from_the_sets_first_failure_not_each_sessions(monke
             raise ConnectionError("the store is down")
 
         rp.forget_session = down
+        rp._forget_session_created_by = lambda local_id, when: down(local_id)
         jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub))
         receiver.poll_once()
         assert jti not in stub["errs"]
