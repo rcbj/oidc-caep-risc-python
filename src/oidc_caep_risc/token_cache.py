@@ -525,10 +525,19 @@ class SealedCache:
         """This cache's clock, in seconds since the epoch."""
         return self._clock()
 
-    def entries_by(self, kind, value):
-        """The live entries listed under one index name. Stale listings are dropped."""
+    def entries_by(self, kind, value, strict=False):
+        """The live entries listed under one index name. Stale listings are dropped.
+
+        An entry under a key this process does not hold keeps its listing (a process that holds
+        the key reads it) and is left out; with strict it raises KeyUnavailableError instead, so
+        a caller that must find every entry (a revocation) is never told of fewer."""
         out = []
         for slot in self.slots_for(kind, value):
+            body, version = self._read_slot(slot)
+            if body is None and version is not None:
+                if strict:
+                    raise KeyUnavailableError("an entry is sealed under a key this process does not hold")
+                continue
             entry, _version = self._checked(slot, touch=False)
             if entry is None:
                 self._edit_index(index_slot(self._provider, kind, str(value)), remove=slot, name=(kind, str(value)))

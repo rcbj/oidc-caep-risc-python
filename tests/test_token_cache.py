@@ -1211,3 +1211,58 @@ def test_the_retry_time_is_the_earlier_of_iat_and_the_first_failure():
     windows.first("j", 40.0)
     windows.first("j", 90.0)
     assert windows.seen("j") == 40.0, "the first failure, not the last delivery"
+
+
+def test_tokens_removed_is_zero_when_the_removal_was_put_on_the_retry_list(signals):
+    stub, rp_a = signals["stub"], signals["a"]
+    signals["receiver"]._removal_retry_sec = 0
+    seen = []
+    signals["receiver"].on("*", seen.append)
+
+    def down(**_kwargs):
+        raise ConnectionError("the store is down")
+
+    rp_a.sessions.revoke = down
+    _deliver(stub, EVENT["accountDisabled"], _alice(stub))
+    signals["receiver"].poll_once()
+    assert [event.get("tokens_removed") for event in seen] == [0]
+
+
+@pytest.mark.parametrize("deleted_before_failing", [False, True])
+def test_a_removal_queued_past_the_bound_tells_the_callback_exactly_once_when_it_succeeds(deleted_before_failing):
+    from test_ssf import _session
+
+    stub = _start_transmitter()
+    stub["state"]["dpop"] = True
+    try:
+        rp = _rp(store=_CasStore(), provider=_static(), metadata=_metadata(stub["url"], dpop=True))
+        ended = []
+        receiver = SignalsReceiver(transmitter=stub["url"], relying_party=rp, remove_tokens_on=[],
+                                   on_end_sessions=lambda ids, event: ended.append(list(ids)),
+                                   poll_interval_ms=60_000, log=_Quiet(), token_removal_retry_sec=0)
+        receiver.start()
+        receiver.stop()
+        receiver.track(_session("alice-1", "alice", "IDP-A1"))
+        rp.remember_session("alice-1", _login("urn:uuid:alice", "IDP-A1"))
+        real = rp.forget_session
+        calls = []
+
+        def forget(local_id):
+            calls.append(local_id)
+            if len(calls) == 1:
+                if deleted_before_failing:
+                    real(local_id)  # the entry goes, then the call fails
+                raise ConnectionError("the store is down")
+            return real(local_id)
+
+        rp.forget_session = forget
+        jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub))
+        receiver.poll_once()
+        assert ended == [] and len(receiver._retries) == 1
+        for _ in range(3):
+            receiver.poll_once()
+        assert jti in stub["errs"]
+        assert ended == [["alice-1"]], "told exactly once"
+        assert rp.session("alice-1") is None and len(receiver._retries) == 0
+    finally:
+        stub["close"]()

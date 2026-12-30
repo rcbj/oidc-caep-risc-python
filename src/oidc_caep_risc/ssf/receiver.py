@@ -629,7 +629,8 @@ class SignalsReceiver:
             self._log.error(f"ssf: onEndSessions threw for {event['type']} (SET {event['jti']} is still acknowledged): {err}")
 
     def _retried_forget(self, local_id, when, event):
-        """A local retry of a session's removal; the callback is told once it is removed."""
+        """A local retry of a session's removal; the callback is told once no entry made by the
+        SET's time remains (removed now, or already gone), and not when a newer sign-in is kept."""
         if self._rp._forget_session_created_by(local_id, when):
             self._tell_ended([local_id], event)
 
@@ -651,7 +652,7 @@ class SignalsReceiver:
         later = time.time() if when is None else when
         removed = self._removing(jti, event_type, lambda: revoke(**names),
                                  lambda: revoke(**names, created_before=later))
-        return removed or 0
+        return 0 if removed is _QUEUED else (removed or 0)
 
     def _sessions_for(self, event_type, subject):
         if event_type in (EVENT["verification"], EVENT["streamUpdated"]):

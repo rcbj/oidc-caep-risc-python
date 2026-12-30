@@ -370,13 +370,16 @@ class RelyingParty:
 
     def _forget_session_created_by(self, session_id, when):
         """forget_session(), only while the entry was signed in at or before when (seconds since
-        the epoch): a local retry of a Shared Signals removal never ends a later sign-in."""
+        the epoch): a local retry of a Shared Signals removal never ends a later sign-in. True
+        when no such entry remains (removed now, or already gone); False only when a newer
+        sign-in is kept."""
         with self._session_lock(session_id):
             removed = self.sessions.delete_if_created_by(session_id, when)
             if removed:
                 with self._session_locks_guard:
                     self._session_locks.pop(session_id, None)
-            return removed
+                return True
+            return self.sessions.store.get(self.sessions.slot(session_id)) is None
 
     def _forget_held(self, session_id, version=None):
         """Removes the session's tokens; with version, only while the entry still holds it."""
