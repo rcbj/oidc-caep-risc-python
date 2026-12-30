@@ -677,9 +677,17 @@ class SealedCache:
         With created_before (seconds since the epoch), only the entries written at or before
         it: an entry made later (a sign-in after the event) is kept, with its listing."""
         removed = 0
+        unknown = None
         for slot in self.slots_for(kind, value):
             if created_before is not None:
-                if self.delete_slot_created_by(slot, created_before):
+                # An entry under a key this process does not hold cannot be judged; the rest
+                # are still removed, and KeyUnavailableError is raised once at the end.
+                try:
+                    done = self.delete_slot_created_by(slot, created_before)
+                except KeyUnavailableError as err:
+                    unknown = err
+                    continue
+                if done:
                     removed += 1
                 elif self.store.get(slot) is None:
                     self._edit_index(index_slot(self._provider, kind, str(value)), remove=slot, name=(kind, str(value)))
@@ -688,6 +696,8 @@ class SealedCache:
                 removed += 1
             else:
                 self._edit_index(index_slot(self._provider, kind, str(value)), remove=slot, name=(kind, str(value)))
+        if unknown is not None:
+            raise unknown
         return removed
 
     def __len__(self):

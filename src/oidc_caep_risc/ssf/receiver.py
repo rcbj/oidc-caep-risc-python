@@ -45,6 +45,10 @@ LOCAL_RETRY_DEFAULT_SEC = 30 * 24 * 3600
 RETRY_CLOCK_TOLERANCE_SEC = 60.0
 
 
+# What _removing returns when a removal was put on the local retry list.
+_QUEUED = object()
+
+
 class _RemovalRefused(Exception):
     """Removing what a SET ends kept failing past the bound: the SET is refused (setErrs), and
     each removal that failed is retried locally."""
@@ -125,6 +129,10 @@ class _FailureWindows:
         self._first[jti] = now
         return now
 
+    def seen(self, jti):
+        """When removing what the SET ends first failed, or None."""
+        return None if jti is None else self._first.get(jti)
+
     def done(self, jti):
         self._first.pop(jti, None)
         self._evicted.pop(jti, None)
@@ -135,10 +143,11 @@ def _failed_for(now, first):
 
 
 def _set_time(payload, arrived):
-    """The SET's iat when it carries a number, else the time it arrived."""
+    """The earlier of the SET's iat (when it carries a number) and the time it arrived, which
+    for a SET delivered again is the time of its first failure."""
     iat = payload.get("iat") if isinstance(payload, dict) else None
     if isinstance(iat, (int, float)) and not isinstance(iat, bool):
-        return float(iat)
+        return min(float(iat), float(arrived))
     return float(arrived)
 
 
@@ -532,7 +541,8 @@ class SignalsReceiver:
         if not isinstance(events, dict) or not events:
             raise OidcError("validation", "the SET carries no events")
         # Toward revocation: a retry also ends what was created up to the tolerance after it.
-        when = _set_time(payload, time.time()) + self._retry_tolerance_sec
+        arrived = self._windows.seen(jti)
+        when = _set_time(payload, time.time() if arrived is None else arrived) + self._retry_tolerance_sec
         for event_type, body in events.items():
             subject = subject_of(payload.get("sub_id") if payload.get("sub_id") is not None else (body or {}).get("subject"), self._config["issuer"])
             sessions = self._sessions_for(event_type, subject)
@@ -550,27 +560,32 @@ class SignalsReceiver:
             if isinstance(payload.get("txn"), str):
                 event["txn"] = payload["txn"]
             if ends:
-                # The library's own removals come first, then the application's callback; a
-                # callback that throws is logged and the SET is still acknowledged.
-                for local_id in sessions:
-                    # The cached tokens go first: when that fails the session stays in the
-                    # index, so the SET delivered again finds it and ends it again.
-                    if self._rp is not None:
-                        self._removing(jti, event_type,
-                                       lambda local_id=local_id: self._rp.forget_session(local_id),
-                                       lambda local_id=local_id: self._rp._forget_session_created_by(local_id, when))
-                    with self._added_lock:
-                        gone = self._index.remove(local_id)
-                        if gone is not None:
-                            try:
-                                self._subject_gone(gone)
-                            except Exception as err:
-                                self._note(f"ssf: Remove Subject failed: {err}")
-                self._count(add_sessions_ended=len(sessions))
+                # The library's own removals come first, then the application's callback, told
+                # of each session removed so far, even when a later one fails (pending or
+                # refused); a callback that throws is logged and the SET is still acknowledged.
+                removed = []
                 try:
-                    self._on_end(sessions, event)
-                except Exception as err:
-                    self._log.error(f"ssf: onEndSessions threw for {event_type} (SET {jti} is still acknowledged): {err}")
+                    for local_id in sessions:
+                        # The cached tokens go first: when that fails the session stays in the
+                        # index, so the SET delivered again finds it and ends it again.
+                        queued = False
+                        if self._rp is not None:
+                            queued = self._removing(
+                                jti, event_type,
+                                lambda local_id=local_id: self._rp.forget_session(local_id),
+                                lambda local_id=local_id: self._retried_forget(local_id, when, event),
+                            ) is _QUEUED
+                        with self._added_lock:
+                            gone = self._index.remove(local_id)
+                            if gone is not None:
+                                try:
+                                    self._subject_gone(gone)
+                                except Exception as err:
+                                    self._note(f"ssf: Remove Subject failed: {err}")
+                        if not queued:
+                            removed.append(local_id)
+                finally:
+                    self._tell_ended(removed, event)
             if self._rp is not None and event_type in self._remove_on:
                 event["tokens_removed"] = self._remove_tokens(event_type, subject, jti, when)
             for handler in list(self._handlers.get(event_type, [])) + list(self._handlers.get("*", [])):
@@ -601,7 +616,22 @@ class SignalsReceiver:
             )
             self._retries.add(event_type, retry, now + self._retry_lifetime())
             self._refused_removals += 1
-            return None
+            return _QUEUED
+
+    def _tell_ended(self, removed, event):
+        """on_end_sessions for the sessions removed; a callback that throws is logged."""
+        if not removed:
+            return
+        self._count(add_sessions_ended=len(removed))
+        try:
+            self._on_end(list(removed), event)
+        except Exception as err:
+            self._log.error(f"ssf: onEndSessions threw for {event['type']} (SET {event['jti']} is still acknowledged): {err}")
+
+    def _retried_forget(self, local_id, when, event):
+        """A local retry of a session's removal; the callback is told once it is removed."""
+        if self._rp._forget_session_created_by(local_id, when):
+            self._tell_ended([local_id], event)
 
     def _retry_lifetime(self):
         cache = getattr(self._rp, "sessions", None)

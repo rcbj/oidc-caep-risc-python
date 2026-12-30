@@ -1145,3 +1145,69 @@ def test_an_entry_with_no_creation_time_is_covered_by_any_late_retry_and_is_neve
     assert "created_at" not in store.get(slot)["body"], "a read never stamps a creation time"
     assert cache.delete_if_created_by("s", 0.0) is True
     assert store.get(slot) is None
+
+
+def test_a_set_ending_two_sessions_tells_the_callback_of_the_first_when_the_second_fails():
+    from test_ssf import _session
+
+    stub = _start_transmitter()
+    stub["state"]["dpop"] = True
+    try:
+        rp = _rp(store=_CasStore(), provider=_static(), metadata=_metadata(stub["url"], dpop=True))
+        ended = []
+        receiver = SignalsReceiver(transmitter=stub["url"], relying_party=rp, remove_tokens_on=[],
+                                   on_end_sessions=lambda ids, event: ended.append(list(ids)),
+                                   poll_interval_ms=60_000, log=_Quiet())
+        receiver.start()
+        receiver.stop()
+        receiver.track(_session("alice-1", "alice", "IDP-A1"))
+        receiver.track(_session("alice-2", "alice", "IDP-A2"))
+        real = rp.forget_session
+        calls = []
+
+        def forget(local_id):
+            calls.append(local_id)
+            if len(calls) == 2:  # the second session's removal fails once
+                raise ConnectionError("the store is down")
+            return real(local_id)
+
+        rp.forget_session = forget
+        jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub))
+        receiver.poll_once()
+        assert ended == [[calls[0]]], "told of the session removed before the failure"
+        assert jti not in stub["acked"] and jti not in stub["errs"]
+        receiver.poll_once()
+        receiver.poll_once()
+        assert ended == [[calls[0]], [calls[1]]]
+        assert sorted(calls[:2]) == ["alice-1", "alice-2"]
+        assert jti in stub["acked"]
+    finally:
+        stub["close"]()
+
+
+def test_revoke_goes_on_past_an_entry_under_an_unknown_key_and_raises_once_at_the_end():
+    other = bytes(range(100, 132))
+    store = _CasStore()
+    old = SessionTokenCache(store, cache_key_provider=StaticCacheKeyProvider({"k1": KEY_1, "k9": other}, "k9", INDEX))
+    old.set("x1", _login("urn:uuid:alice", "IDP-1", "AT-1", email="alice@example.com"))
+    both = SessionTokenCache(store, cache_key_provider=StaticCacheKeyProvider({"k1": KEY_1, "k9": other}, "k1", INDEX))
+    both.set("x2", _login("urn:uuid:alice", "IDP-2", "AT-2", email="alice@example.com"))
+    both.set("x3", _login("urn:uuid:bob", "IDP-3", "AT-3", email="alice@example.com"))  # by email only
+    current = SessionTokenCache(store, cache_key_provider=StaticCacheKeyProvider({"k1": KEY_1}, "k1", INDEX))
+    with pytest.raises(token_cache.KeyUnavailableError):
+        current.revoke(person="urn:uuid:alice", email="alice@example.com", created_before=time.time() + 100)
+    assert store.get(current.slot("x2")) is None and store.get(current.slot("x3")) is None
+    assert store.get(current.slot("x1")) is not None, "kept: its age cannot be judged"
+
+
+def test_the_retry_time_is_the_earlier_of_iat_and_the_first_failure():
+    from oidc_caep_risc.ssf import receiver as receiver_module
+
+    assert receiver_module._set_time({"iat": 100}, 50.0) == 50.0
+    assert receiver_module._set_time({"iat": 100}, 150.0) == 100.0
+    assert receiver_module._set_time({}, 70.0) == 70.0
+    windows = receiver_module._FailureWindows()
+    assert windows.seen("j") is None
+    windows.first("j", 40.0)
+    windows.first("j", 90.0)
+    assert windows.seen("j") == 40.0, "the first failure, not the last delivery"

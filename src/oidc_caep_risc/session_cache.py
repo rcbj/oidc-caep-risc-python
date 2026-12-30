@@ -10,6 +10,7 @@ before, over a backing SessionTokenStore that holds only sealed records under ha
 import logging
 
 from .token_cache import (
+    KeyUnavailableError,
     MemoryRecordStore,
     SealedCache,
     warn_once,
@@ -98,11 +99,23 @@ class SessionTokenCache(SealedCache, SessionTokenStore):
         """
         if idp_session and session_only:
             return self.remove_by("sid", idp_session, created_before=created_before)
-        removed = 0
+        passes = []
         if idp_session:
-            removed += self.remove_by("sid", idp_session, created_before=created_before)
+            passes.append(("sid", idp_session))
         if person:
-            removed += self.remove_by("sub", person, created_before=created_before)
+            passes.append(("sub", person))
         if email:
-            removed += self.remove_by("email", str(email).lower(), created_before=created_before)
+            passes.append(("email", str(email).lower()))
+        # Every pass runs: an entry (or a listing) under a key this process does not hold stops
+        # neither the rest of its pass nor the later ones, and KeyUnavailableError is raised once
+        # at the end, so a caller retrying the revocation knows it is not finished.
+        removed = 0
+        unknown = None
+        for kind, value in passes:
+            try:
+                removed += self.remove_by(kind, value, created_before=created_before)
+            except KeyUnavailableError as err:
+                unknown = err
+        if unknown is not None:
+            raise unknown
         return removed
