@@ -50,6 +50,13 @@ class MemorySessionIndex:
         with self._lock:
             return self._sessions.pop(local_id, None)
 
+    def peek(self, local_id):
+        """A copy of the indexed session, or None. Nothing is removed. A replacement index may
+        leave it out: an event naming only a provider session then ends that session's own."""
+        with self._lock:
+            found = self._sessions.get(local_id)
+            return None if found is None else dict(found)
+
     def live(self):
         """The sessions still in force, oldest first."""
         with self._lock:

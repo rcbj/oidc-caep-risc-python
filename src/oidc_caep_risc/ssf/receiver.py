@@ -3,6 +3,7 @@
 """A Shared Signals receiver: one poll stream of CAEP and RISC events (RFC 8936)."""
 
 import json
+import math
 import re
 import threading
 import time
@@ -152,6 +153,20 @@ class _FailureWindows:
 
 def _failed_for(now, first):
     return "longer than this process remembers" if first == float("-inf") else f"{int(now - first)} s"
+
+
+def _number(value):
+    """A JSON number (not a bool) as a float, or None for anything else. A number that is not
+    finite (Python's json reads Infinity, -Infinity and NaN) raises ValueError."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError("not a finite number") from None
+    if not math.isfinite(number):
+        raise ValueError("not a finite number")
+    return number
 
 
 def _set_time(payload, arrived):
@@ -553,10 +568,13 @@ class SignalsReceiver:
         events = payload.get("events")
         if not isinstance(events, dict) or not events:
             raise OidcError("validation", "the SET carries no events")
-        # Toward revocation: a retry also ends what was created up to the tolerance after it.
-        raw_iat = payload.get("iat")
+        try:
+            iat = _number(payload.get("iat"))
+        except ValueError:
+            raise OidcError("validation", "the SET's iat is not a finite number") from None
         # A SET this old is past the bound however this process remembers its jti.
-        self._set_iat = float(raw_iat) if isinstance(raw_iat, (int, float)) and not isinstance(raw_iat, bool) else None
+        self._set_iat = iat
+        # Toward revocation: a retry also ends what was created up to the tolerance after it.
         arrived = self._windows.seen(jti)
         when = _set_time(payload, time.time() if arrived is None else arrived) + self._retry_tolerance_sec
         for event_type, body in events.items():
@@ -685,8 +703,27 @@ class SignalsReceiver:
         elif subject.get("email"):
             found = list(self._index.by_email(subject["email"]))
         if subject.get("idpSession"):
-            found += [one for one in self._index.by_idp_session(subject["idpSession"]) if one not in found]
+            by_sid = list(self._index.by_idp_session(subject["idpSession"]))
+            found += [one for one in by_sid if one not in found]
+            if not subject.get("person") and not subject.get("email"):
+                # An account-wide event that names only a session ends every session of the
+                # people who own that session's sessions; the sid's own are what is ended when
+                # no owner can be found.
+                for person in self._owners_of(by_sid):
+                    found += [one for one in self._index.by_person(person) if one not in found]
         return found
+
+    def _owners_of(self, local_ids):
+        """The people (person) who own these sessions; none when the index has no peek()."""
+        peek = getattr(self._index, "peek", None)
+        if not callable(peek):
+            return []
+        owners = []
+        for local_id in local_ids:
+            record = peek(local_id) or {}
+            if record.get("person") and record["person"] not in owners:
+                owners.append(record["person"])
+        return owners
 
     def verify(self, state=None):
         """Asks the transmitter for a verification event."""
