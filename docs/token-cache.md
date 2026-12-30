@@ -112,7 +112,7 @@ The receiver's own `MemorySessionIndex` stays in this process's memory and keeps
 - **The time a retry is limited to** is the earlier of the SET's `iat` and the time its first failure was seen, not its last delivery.
 - **A failed refresh.** Only an `invalid_grant` answer removes the entry, by compare-and-set on the version just read. When that read finds another process's rotated refresh token, the entry is kept and those tokens are used; when it finds nothing, nothing is removed. A network failure or a 5xx keeps the entry and raises.
 - **`TokenSet` and `AuthorizationTransaction` pickle as plain dicts**, so a node on an older release loads them during a rolling deploy. An unpickled one is a plain `dict` and no longer redacts its `repr`: wrap it in `TokenSet(...)` again before it can reach a log.
-- **An account-wide event naming one session** (a complex subject with `user` and `session`) ends every session of the user; only CAEP `session-revoked` is narrowed to the session it names.
+- **An account-wide event naming one session** (a complex subject with `user` and `session`) ends every session of the user; only CAEP `session-revoked` is narrowed to the session it names. One whose subject names only a session ends every session (and removes every cached sign-in) of the people who own that session's sessions, and only the session's own when no owner is found.
 
 ## Redaction
 

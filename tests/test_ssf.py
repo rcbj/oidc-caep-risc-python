@@ -460,3 +460,26 @@ def test_a_failed_poll_is_counted_in_health(stub):
     health = receiver.health()
     assert health["running"] is False
     assert health["last_error"] and health["last_error_at"] is not None
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_an_account_wide_event_naming_only_a_session_ends_every_session_of_its_owner(owned):
+    own = _start_transmitter()
+    try:
+        ended = []
+        receiver = SignalsReceiver(transmitter=own["url"], headers=lambda: {"authorization": "Bearer app-token"},
+                                   on_end_sessions=lambda ids, event: ended.extend(ids), poll_interval_ms=60_000,
+                                   log=_Quiet())
+        receiver.start()
+        receiver.stop()
+        if owned:
+            receiver.track(_session("L-o1", "ola", "IDP-O1"))
+        else:
+            receiver.track({"local_id": "L-o1", "idp_session": "IDP-O1"})  # no owner recorded
+        receiver.track(_session("L-o2", "ola", "IDP-O2"))
+        receiver.track(_session("L-p1", "pat", "IDP-P1"))
+        _deliver(own, EVENT["accountDisabled"], {"format": "complex", "session": {"format": "opaque", "id": "IDP-O1"}})
+        receiver.poll_once()
+        assert sorted(ended) == (["L-o1", "L-o2"] if owned else ["L-o1"])
+    finally:
+        own["close"]()

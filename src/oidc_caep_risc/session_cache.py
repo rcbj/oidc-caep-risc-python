@@ -94,14 +94,21 @@ class SessionTokenCache(SealedCache, SessionTokenStore):
 
         With idp_session and session_only (CAEP session-revoked naming a session), only the
         entries of that provider session. Otherwise every entry of the person and of the email,
-        and of the provider session when one is named. With created_before (seconds since the
-        epoch), only the entries signed in at or before it.
+        and of the provider session when one is named. Naming only a provider session (an
+        account-wide event), every entry of the people who own that session's entries, and the
+        session's own when no owner is found. With created_before (seconds since the epoch), only
+        the entries signed in at or before it.
         """
         if idp_session and session_only:
             return self.remove_by("sid", idp_session, created_before=created_before)
         passes = []
         if idp_session:
             passes.append(("sid", idp_session))
+        if idp_session and not person and not email:
+            for entry in self.entries_by("sid", idp_session):
+                owner = entry.get("subject") if isinstance(entry, dict) else None
+                if owner and ("sub", owner) not in passes:
+                    passes.append(("sub", owner))
         if person:
             passes.append(("sub", person))
         if email:

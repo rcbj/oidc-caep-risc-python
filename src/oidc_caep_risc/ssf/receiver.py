@@ -703,8 +703,27 @@ class SignalsReceiver:
         elif subject.get("email"):
             found = list(self._index.by_email(subject["email"]))
         if subject.get("idpSession"):
-            found += [one for one in self._index.by_idp_session(subject["idpSession"]) if one not in found]
+            by_sid = list(self._index.by_idp_session(subject["idpSession"]))
+            found += [one for one in by_sid if one not in found]
+            if not subject.get("person") and not subject.get("email"):
+                # An account-wide event that names only a session ends every session of the
+                # people who own that session's sessions; the sid's own are what is ended when
+                # no owner can be found.
+                for person in self._owners_of(by_sid):
+                    found += [one for one in self._index.by_person(person) if one not in found]
         return found
+
+    def _owners_of(self, local_ids):
+        """The people (person) who own these sessions; none when the index has no peek()."""
+        peek = getattr(self._index, "peek", None)
+        if not callable(peek):
+            return []
+        owners = []
+        for local_id in local_ids:
+            record = peek(local_id) or {}
+            if record.get("person") and record["person"] not in owners:
+                owners.append(record["person"])
+        return owners
 
     def verify(self, state=None):
         """Asks the transmitter for a verification event."""

@@ -1354,3 +1354,11 @@ def test_a_strict_lookup_reports_each_entry_it_cannot_read_with_its_version():
     slot = writer.slot("a")
     assert raised.value.unreadable == [(slot, store.get(slot)["version"])]
 
+
+
+def test_an_account_wide_event_naming_only_a_session_removes_every_entry_of_its_owner(signals):
+    stub, rp_a, rp_b = signals["stub"], signals["a"], signals["b"]
+    _seed(rp_b)
+    _deliver(stub, EVENT["accountDisabled"], {"format": "complex", "session": {"format": "opaque", "id": "IDP-A1"}})
+    signals["receiver"].poll_once()
+    assert _left(rp_a) == {"bob-1"}, "every sign-in of the person who owns the session"
