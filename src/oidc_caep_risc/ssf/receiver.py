@@ -65,6 +65,7 @@ class _LocalRetries:
         self._per_poll = per_poll
         self._per_poll_sec = per_poll_sec
         self._lock = threading.Lock()
+        self._budget_logged = False  # logged once until a poll gets through the whole list again
 
     def __len__(self):
         with self._lock:
@@ -81,16 +82,26 @@ class _LocalRetries:
             self._log.error(f"ssf: the local retry list holds {self._limit} removals; dropped the oldest, for {dropped[0]}")
 
     def run(self, now):
-        """Gives up to per_poll entries, for up to per_poll_sec, one try each."""
+        """Gives up to per_poll entries, for up to per_poll_sec, one try each, from the front;
+        an entry that fails again goes to the back. When the budget runs out with entries not
+        yet tried, that is logged once, until a poll gets through the whole list again."""
         started = time.monotonic()
         with self._lock:
-            turns = min(len(self._items), self._per_poll)
-        for _ in range(turns):
-            if time.monotonic() - started >= self._per_poll_sec:
+            waiting = len(self._items)
+        tried = 0
+        while tried < waiting:
+            if tried >= self._per_poll or time.monotonic() - started >= self._per_poll_sec:
+                if not self._budget_logged:
+                    self._budget_logged = True
+                    self._log.warn(
+                        f"ssf: the local retry list holds {waiting} removals, more than one poll's budget "
+                        f"({self._per_poll} entries or {self._per_poll_sec} s); the rest wait for the next polls"
+                    )
                 return
+            tried += 1
             with self._lock:
                 if not self._items:
-                    return
+                    break
                 item = self._items.popleft()
             event_type, remove, until = item
             try:
@@ -102,6 +113,7 @@ class _LocalRetries:
                         self._trim()
                 else:
                     self._log.error(f"ssf: a local retry of a removal for {event_type} reached its deadline and was dropped ({type(err).__name__})")
+        self._budget_logged = False
 
 
 class _FailureWindows:

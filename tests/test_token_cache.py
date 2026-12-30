@@ -1266,3 +1266,49 @@ def test_a_removal_queued_past_the_bound_tells_the_callback_exactly_once_when_it
         assert rp.session("alice-1") is None and len(receiver._retries) == 0
     finally:
         stub["close"]()
+
+
+def test_with_a_cap_of_one_an_evicted_jti_is_past_the_bound_never_given_a_fresh_window():
+    from oidc_caep_risc.ssf import receiver as receiver_module
+
+    windows = receiver_module._FailureWindows(limit=1)
+    assert windows.first("a", 100.0) == 100.0
+    assert windows.first("b", 101.0) == 101.0  # evicts "a"
+    first = windows.first("a", 102.0)
+    assert first == float("-inf")
+    assert not 102.0 - first < 15 * 60, "past the 15-minute bound at once"
+    assert windows.first("a", 103.0) == float("-inf"), "and stays so; no fresh window"
+
+
+def test_running_out_of_the_retry_budget_is_logged_once():
+    from oidc_caep_risc.ssf import receiver as receiver_module
+
+    class _Recording:
+        def __init__(self):
+            self.warnings = []
+
+        def info(self, message):
+            return None
+
+        def warn(self, message):
+            self.warnings.append(message)
+
+        def error(self, message):
+            return None
+
+    log = _Recording()
+    retries = receiver_module._LocalRetries(log, per_poll=2)
+
+    def failing():
+        raise ConnectionError("down")
+
+    for _ in range(5):
+        retries.add("e", failing, float("inf"))
+    retries.run(0.0)
+    retries.run(0.0)
+    retries.run(0.0)
+    assert len(log.warnings) == 1 and "budget" in log.warnings[0]
+    small = receiver_module._LocalRetries(log, per_poll=10)
+    small.add("e", failing, float("inf"))
+    small.run(0.0)
+    assert len(log.warnings) == 1, "a list within the budget logs nothing"
