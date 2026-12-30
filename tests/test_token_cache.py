@@ -1610,3 +1610,58 @@ def test_past_the_bound_a_session_removal_deletes_the_unread_sign_in_it_took_and
     finally:
         stub["close"]()
 
+
+
+def test_a_session_removal_retry_takes_the_generation_when_the_first_failure_had_none():
+    from test_ssf import _session
+
+    ended = []
+    stub, store, a, b, c, receiver = _split_nodes(retry_sec=0, remove_tokens_on=[],
+                                                  on_end_sessions=lambda ids, event: ended.extend(ids))
+    try:
+        b.remember_session("alice-1", _login("urn:uuid:alice", "IDP-A1", "AT-a1"))  # under k1
+        receiver.track(_session("alice-1", "alice", "IDP-A1"))
+        real = a._forget_session_created_by
+        calls = []
+
+        def flaky(local_id, when):
+            calls.append(local_id)
+            if len(calls) == 1:
+                raise ConnectionError("the store is down")  # nothing to take at the first failure
+            return real(local_id, when)
+
+        a._forget_session_created_by = flaky
+        _deliver(stub, EVENT["sessionRevoked"], {"format": "complex", "user": _alice(stub),
+                                                 "session": {"format": "opaque", "id": "IDP-A1"}})
+        for _ in range(3):
+            receiver.poll_once()
+            if len(receiver._retries) == 1:
+                break
+        receiver.poll_once()
+        assert c.session("alice-1") is None and ended == ["alice-1"]
+        assert len(receiver._retries) == 0
+        assert "alice-1" not in a._session_locks, "its lock goes with it"
+    finally:
+        stub["close"]()
+
+
+def test_a_revocation_keeps_a_record_it_reads_the_same_twice_and_cannot_judge():
+    _stub, store, a, _b, c, _receiver = _split_nodes()
+    c.remember_session("alice-1", _alice_login())
+    slot = a.sessions.slot("alice-1")
+    record = json.loads(store.rows[slot])
+    store.rows[slot] = json.dumps(dict(record, kid="k9", version="x"))  # no key, no usable version
+    reads = []
+    real_get = store.get
+
+    def counting(one):
+        if one == slot:
+            reads.append(one)
+        return real_get(one)
+
+    store.get = counting
+    with pytest.raises(token_cache.KeyUnavailableError) as raised:
+        a.sessions.revoke(person="urn:uuid:alice", created_before=time.time() + 60)
+    assert raised.value.unreadable == [(slot, None)]
+    assert len(reads) < 10, "read a few times, not until the attempts run out"
+    assert slot in store.rows
