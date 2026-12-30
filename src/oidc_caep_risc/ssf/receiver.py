@@ -579,6 +579,8 @@ class SignalsReceiver:
         when = _set_time(payload, time.time() if arrived is None else arrived) + self._retry_tolerance_sec
         for event_type, body in events.items():
             subject = subject_of(payload.get("sub_id") if payload.get("sub_id") is not None else (body or {}).get("subject"), self._config["issuer"])
+            # Read before the sessions are ended, which takes them out of the index.
+            owners = self._sid_owners(event_type, subject)
             sessions = self._sessions_for(event_type, subject)
             ends = event_type in self._end_on and len(sessions) > 0
             event = {
@@ -621,7 +623,7 @@ class SignalsReceiver:
                 finally:
                     self._tell_ended(removed, event)
             if self._rp is not None and event_type in self._remove_on:
-                event["tokens_removed"] = self._remove_tokens(event_type, subject, jti, when)
+                event["tokens_removed"] = self._remove_tokens(event_type, subject, jti, when, owners)
             for handler in list(self._handlers.get(event_type, [])) + list(self._handlers.get("*", [])):
                 try:
                     handler(event)
@@ -674,7 +676,15 @@ class SignalsReceiver:
         absolute = getattr(cache, "_absolute", 0) or 0
         return absolute if absolute > 0 else LOCAL_RETRY_DEFAULT_SEC
 
-    def _remove_tokens(self, event_type, subject, jti=None, when=None):
+    def _sid_owners(self, event_type, subject):
+        """For an account-wide event naming only a provider session: the people who own its
+        sessions in this receiver's index. Otherwise none."""
+        if (not subject.get("idpSession") or subject.get("person") or subject.get("email")
+                or event_type == EVENT["sessionRevoked"]):
+            return []
+        return self._owners_of(self._index.by_idp_session(subject["idpSession"]))
+
+    def _remove_tokens(self, event_type, subject, jti=None, when=None, owners=()):
         """Removes the subject's entries from the relying party's cache, through its store."""
         cache = getattr(self._rp, "sessions", None)
         revoke = getattr(cache, "revoke", None)
@@ -684,10 +694,9 @@ class SignalsReceiver:
             "person": subject.get("person"), "email": subject.get("email"), "idp_session": subject.get("idpSession"),
             "session_only": event_type == EVENT["sessionRevoked"] and bool(subject.get("idpSession")),
         }
-        if names["idp_session"] and not names["session_only"] and not names["person"] and not names["email"]:
-            owners = self._owners_of(self._index.by_idp_session(names["idp_session"]))
-            if owners:
-                names["owners"] = owners
+        if owners and names["idp_session"] and not names["session_only"] and not names["person"] \
+                and not names["email"]:
+            names["owners"] = list(owners)
         later = time.time() if when is None else when
         removed = self._removing(jti, event_type, lambda: revoke(**names),
                                  lambda: revoke(**names, created_before=later))

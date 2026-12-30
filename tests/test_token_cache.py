@@ -1353,7 +1353,7 @@ def test_a_strict_lookup_reports_each_entry_it_cannot_read_with_its_version():
     with pytest.raises(token_cache.KeyUnavailableError) as raised:
         reader.entries_by("sub", "s", strict=True)
     slot = writer.slot("a")
-    assert raised.value.unreadable == [(slot, store.get(slot)["version"])]
+    assert raised.value.unreadable == [(slot, store.get(slot)["generation"])]
 
 
 
