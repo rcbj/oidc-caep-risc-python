@@ -4,13 +4,19 @@
 
 What a store holds under a slot is a record, a JSON-serializable dict:
 
-    {"v": 1, "kid": ..., "nonce": b64url(12 bytes), "ct": b64url(ciphertext + tag), "version": n}
+    {"v": 1, "kid": ..., "nonce": b64url(12 bytes), "ct": b64url(ciphertext + tag), "version": n,
+     "generation": g}
 
 or, for an application-supplied store with no key provider, the unencrypted form
 
-    {"v": 0, "version": n, "body": {...}}
+    {"v": 0, "version": n, "generation": g, "body": {...}}
 
-The plaintext of an envelope is the JSON of {"version", "created_at", "last_used_at", "entry"}.
+The plaintext of an envelope is the JSON of {"version", "generation", "created_at",
+"last_used_at", "entry"}. The generation is drawn afresh by every set() and kept by every
+other write (a touch, a replace, a re-seal under another key), so it names one sign-in; it is
+in clear beside the envelope, and must equal the sealed one when present, so a process that
+cannot open the record can still tell whether it is the entry it saw before. A record written
+by an earlier release has none, and one without the clear copy opens with the sealed value.
 The additional authenticated data is the length-prefixed (4-byte big-endian) concatenation of
 the UTF-8 of "iya-token-cache/v1", the namespace, the slot and the key id, so an envelope
 moved to another slot, namespace or key id does not open. A record whose tag does not verify,
@@ -310,7 +316,10 @@ def seal(provider, namespace, slot, body):
     nonce = secrets.token_bytes(12)
     plain = json.dumps(body, separators=(",", ":")).encode("utf-8")
     ct = AESGCM(key).encrypt(nonce, plain, _aad(namespace, slot, kid))
-    return {"v": 1, "kid": kid, "nonce": _b64u(nonce), "ct": _b64u(ct), "version": body["version"]}
+    record = {"v": 1, "kid": kid, "nonce": _b64u(nonce), "ct": _b64u(ct), "version": body["version"]}
+    if body.get("generation") is not None:
+        record["generation"] = body["generation"]
+    return record
 
 
 OPENED, MISS, BROKEN = "opened", "miss", "broken"
@@ -348,6 +357,11 @@ def _open(provider, namespace, slot, record):
     version = body.get("version") if isinstance(body, dict) else None
     if (not isinstance(version, int) or isinstance(version, bool) or version != record.get("version")):
         return BROKEN, None
+    # A clear generation must be the sealed one; a record without the clear field opens with
+    # the sealed value. A future release that adds a clear field must likewise accept a record
+    # missing it, as written by this one.
+    if "generation" in record and record.get("generation") != body.get("generation"):
+        return BROKEN, None
     return OPENED, body
 
 
@@ -359,7 +373,10 @@ def open_record(provider, namespace, slot, record):
 
 def _record(provider, namespace, slot, body):
     if provider is None:
-        return {"v": 0, "version": body["version"], "body": body}
+        record = {"v": 0, "version": body["version"], "body": body}
+        if body.get("generation") is not None:
+            record["generation"] = body["generation"]
+        return record
     return seal(provider, namespace, slot, body)
 
 
@@ -405,7 +422,12 @@ class SealedCache:
     # -- the backing store, record by record ----------------------------------------------
 
     def _read_slot(self, slot, miss_raises=False):
-        """(body, version), or (None, None) for no entry.
+        """(body, version), or (None, None) for no entry; see _read_slot_generation()."""
+        body, version, _generation = self._read_slot_generation(slot, miss_raises)
+        return body, version
+
+    def _read_slot_generation(self, slot, miss_raises=False):
+        """(body, version, generation), or (None, None, None) for no entry.
 
         A broken record is deleted. A record under an unknown key id is kept and read as
         (None, its version), so a write that means to replace it can, by compare-and-set; with
@@ -414,17 +436,19 @@ class SealedCache:
         """
         record = self.store.get(slot)
         if record is None:
-            return None, None
+            return None, None, None
         status, body = _open(self._provider, self._namespace, slot, record)
         if status == MISS and miss_raises:
             raise KeyUnavailableError("an index record is sealed under a key this process does not hold")
         if status == MISS:
             version = record.get("version")
-            return None, (version if isinstance(version, int) and not isinstance(version, bool) else None)
+            generation = record.get("generation")
+            return (None, (version if isinstance(version, int) and not isinstance(version, bool) else None),
+                    generation if isinstance(generation, int) and not isinstance(generation, bool) else None)
         if status == BROKEN:
             self._drop_broken(slot, record)
-            return None, None
-        return body, body["version"]
+            return None, None, None
+        return body, body["version"], body.get("generation")
 
     def _read_index(self, islot):
         """(body, version) of an index record, or (None, None). A record under an unknown key id
@@ -499,8 +523,8 @@ class SealedCache:
             old, version = self._read_slot(slot)
             now = self._clock()
             fresh = old is None and version is None
-            body = {"version": _generation() if fresh else version + 1, "created_at": now,
-                    "last_used_at": now, "entry": dict(entry)}
+            body = {"version": _generation() if fresh else version + 1, "generation": _generation(),
+                    "created_at": now, "last_used_at": now, "entry": dict(entry)}
             if expires_at is not None:
                 body["expires_at"] = float(expires_at)
             if self._cas(slot, version, body):
@@ -531,15 +555,15 @@ class SealedCache:
         An entry under a key this process does not hold keeps its listing (a process that holds
         the key reads it) and is left out; with strict, once every listed entry has been read,
         KeyUnavailableError is raised carrying .found (the entries it could read) and
-        .unreadable (a (slot, version) pair for each it could not), so a caller that must find
-        every entry (a revocation) acts on what it read and knows the rest remain, as they
-        were when it looked."""
+        .unreadable (a (slot, generation) pair for each it could not; see the module's
+        docstring), so a caller that must find every entry (a revocation) acts on what it read
+        and knows which entries remained when it looked."""
         out = []
         unreadable = []
         for slot in self.slots_for(kind, value):
-            body, version = self._read_slot(slot)
+            body, version, generation = self._read_slot_generation(slot)
             if body is None and version is not None:
-                unreadable.append((slot, version))
+                unreadable.append((slot, generation))
                 continue
             entry, _version = self._checked(slot, touch=False)
             if entry is None:

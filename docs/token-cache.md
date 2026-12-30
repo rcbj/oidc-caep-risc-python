@@ -29,7 +29,7 @@ Everything that needs nothing outside the process is on; everything that needs t
 Every entry the store holds is an envelope, a JSON-serializable dictionary:
 
 ```json
-{"v": 1, "kid": "...", "nonce": "<12 random bytes, base64url>", "ct": "<ciphertext and tag, base64url>", "version": 3}
+{"v": 1, "kid": "...", "nonce": "<12 random bytes, base64url>", "ct": "<ciphertext and tag, base64url>", "version": 3, "generation": 7}
 ```
 
 The cipher is AES-256-GCM from `cryptography` (`AESGCM`), with a fresh random nonce on every write. The additional authenticated data is the length-prefixed (4-byte big-endian length, then the bytes) UTF-8 of `iya-token-cache/v1`, the store namespace (`oidc-caep-risc/sessions`), the hashed slot key and `kid`, so an envelope copied to another slot, another namespace or another key id does not open. The plaintext holds the entry, its `version`, `created_at` and `last_used_at`.
@@ -38,7 +38,7 @@ An entry that does not open (a tampered envelope, a malformed one, a record from
 
 An entry sealed under a key id the provider does not know is a miss and is **kept**: during a rolling key rotation, a process that has not yet got the new key, or has already dropped the old one, loses nothing, and the processes that hold the key still read it. `forget_session` and a Shared Signals removal still delete it. An error the key provider itself raises (a KMS that cannot be reached) is raised to the caller and deletes nothing.
 
-Each entry's `version` starts at a random 63-bit number and goes up by one on every write, so a compare-and-set holding the version of a sign-in that was removed and made again under the same session id fails. The base64url fields are decoded strictly: the URL-safe alphabet, no padding.
+Each entry's `version` starts at a random 63-bit number and goes up by one on every write, so a compare-and-set holding the version of a sign-in that was removed and made again under the same session id fails. Each entry also carries a `generation`, drawn afresh when a sign-in is stored and kept by every later write (a touch, a re-seal under another key), in clear beside the envelope and equal to the sealed copy when present (a record without it opens), so a process that cannot open an entry can still tell whether it is the sign-in it saw before. The base64url fields are decoded strictly: the URL-safe alphabet, no padding.
 
 ## Key providers
 
@@ -57,7 +57,7 @@ keys = StaticCacheKeyProvider({"2026-12": key_bytes}, "2026-12", index_key=index
 rp = RelyingParty.from_file("oidc.json", session_store=RedisStore(), cache_key_provider=keys)
 ```
 
-**A store you supply with no provider** keeps working as before, unencrypted (`{"v": 0, "version": n, "body": {...}}`), and the library logs one warning naming `cache_key_provider`, once per process. Your store must then keep the entries confidential itself.
+**A store you supply with no provider** keeps working as before, unencrypted (`{"v": 0, "version": n, "generation": g, "body": {...}}`), and the library logs one warning naming `cache_key_provider`, once per process. Your store must then keep the entries confidential itself.
 
 ## The store interface
 
@@ -112,7 +112,7 @@ The receiver's own `MemorySessionIndex` stays in this process's memory and keeps
 - **The time a retry is limited to** is the earlier of the SET's `iat` and the time its first failure was seen, not its last delivery.
 - **A failed refresh.** Only an `invalid_grant` answer removes the entry, by compare-and-set on the version just read. When that read finds another process's rotated refresh token, the entry is kept and those tokens are used; when it finds nothing, nothing is removed. A network failure or a 5xx keeps the entry and raises.
 - **`TokenSet` and `AuthorizationTransaction` pickle as plain dicts**, so a node on an older release loads them during a rolling deploy. An unpickled one is a plain `dict` and no longer redacts its `repr`: wrap it in `TokenSet(...)` again before it can reach a log.
-- **An account-wide event naming one session** (a complex subject with `user` and `session`) ends every session of the user; only CAEP `session-revoked` is narrowed to the session it names. One whose subject names only a session ends every session (and removes every cached sign-in) of the people who own that session's sessions, and only the session's own when no owner is found.
+- **An account-wide event naming one session** (a complex subject with `user` and `session`) ends every session of the user; only CAEP `session-revoked` is narrowed to the session it names. One whose subject names only a session ends every session (and removes every cached sign-in) of the people who own that session's sessions, and only the session's own when no owner is found. The owners are those of the session's cached sign-ins and those of its sessions in the receiver's session index.
 
 ## Redaction
 

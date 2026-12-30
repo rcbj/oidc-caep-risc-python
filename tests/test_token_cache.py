@@ -134,7 +134,7 @@ def test_the_default_store_is_sealed_with_a_random_key_and_holds_no_token_or_ide
     for clear in ("AT-1", "RT-1", "ID-AT-1", "browser-1", "alice", "IDP-1", "alice@example.com"):
         assert clear not in dumped
     record = rp.sessions.store.get(rp.sessions.slot("browser-1"))
-    assert set(record) == {"v", "kid", "nonce", "ct", "version"} and record["v"] == 1
+    assert set(record) == {"v", "kid", "nonce", "ct", "version", "generation"} and record["v"] == 1
     assert len(base64.urlsafe_b64decode(record["nonce"] + "==")) == 12
     assert rp.session("browser-1")["access_token"] == "AT-1"
     # Two clients never share the random key.
@@ -1363,3 +1363,30 @@ def test_an_account_wide_event_naming_only_a_session_removes_every_entry_of_its_
     _deliver(stub, EVENT["accountDisabled"], {"format": "complex", "session": {"format": "opaque", "id": "IDP-A1"}})
     signals["receiver"].poll_once()
     assert _left(rp_a) == {"bob-1"}, "every sign-in of the person who owns the session"
+
+
+def test_an_event_naming_only_a_session_removes_the_sign_ins_of_its_owner_in_the_receivers_index(signals):
+    from test_ssf import _session
+
+    stub, rp_a, rp_b = signals["stub"], signals["a"], signals["b"]
+    _seed(rp_b)
+    # The receiver knows who owns IDP-A9; the token cache holds no sign-in under it.
+    signals["receiver"].track(_session("L-a9", "alice", "IDP-A9"))
+    _deliver(stub, EVENT["accountDisabled"], {"format": "complex", "session": {"format": "opaque", "id": "IDP-A9"}})
+    signals["receiver"].poll_once()
+    assert _left(rp_a) == {"bob-1"}, "every sign-in of the person who owns the session"
+
+
+def test_a_record_without_a_clear_generation_opens_with_the_sealed_one():
+    store = token_cache.MemoryRecordStore()
+    cache = SealedCache(store, key_provider=token_cache.StaticCacheKeyProvider({"k1": bytes(range(32))}, "k1", bytes(32)),
+                        namespace="t")
+    cache.set("s", {"p": "x"})
+    slot = cache.slot("s")
+    record = dict(store.get(slot))
+    sealed = record.pop("generation")
+    store.set(slot, record)
+    body, _version, generation = cache._read_slot_generation(slot)
+    assert body["entry"] == {"p": "x"} and generation == sealed
+    store.set(slot, dict(record, generation=sealed + 1))
+    assert cache._read_slot_generation(slot)[0] is None, "a clear generation that is not the sealed one: broken"

@@ -89,15 +89,16 @@ class SessionTokenCache(SealedCache, SessionTokenStore):
                          idle_timeout_ms=idle_timeout_ms, absolute_lifetime_ms=absolute_lifetime_ms,
                          index=_index_names, clock=clock)
 
-    def revoke(self, person=None, email=None, idp_session=None, session_only=False, created_before=None):
+    def revoke(self, person=None, email=None, idp_session=None, session_only=False, created_before=None,
+               owners=()):
         """Removes the entries a Shared Signals subject names; returns the count.
 
         With idp_session and session_only (CAEP session-revoked naming a session), only the
         entries of that provider session. Otherwise every entry of the person and of the email,
         and of the provider session when one is named. Naming only a provider session (an
         account-wide event), every entry of the people who own that session's entries, and the
-        session's own when no owner is found. With created_before (seconds since the epoch), only
-        the entries signed in at or before it.
+        session's own when no owner is found; owners adds the people the caller knows own it.
+        With created_before (seconds since the epoch), only the entries signed in at or before it.
         """
         if idp_session and session_only:
             return self.remove_by("sid", idp_session, created_before=created_before)
@@ -105,10 +106,12 @@ class SessionTokenCache(SealedCache, SessionTokenStore):
         if idp_session:
             passes.append(("sid", idp_session))
         if idp_session and not person and not email:
-            for entry in self.entries_by("sid", idp_session):
-                owner = entry.get("subject") if isinstance(entry, dict) else None
-                if owner and ("sub", owner) not in passes:
-                    passes.append(("sub", owner))
+            # The owners are those of the session's entries here, and those the caller knows of
+            # (a Shared Signals receiver passes the owners of the session in its own index).
+            found = [entry.get("subject") for entry in self.entries_by("sid", idp_session) if isinstance(entry, dict)]
+            for owner in [*found, *(owners or ())]:
+                if owner and ("sub", str(owner)) not in passes:
+                    passes.append(("sub", str(owner)))
         if person:
             passes.append(("sub", person))
         if email:

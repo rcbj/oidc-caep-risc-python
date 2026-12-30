@@ -684,6 +684,10 @@ class SignalsReceiver:
             "person": subject.get("person"), "email": subject.get("email"), "idp_session": subject.get("idpSession"),
             "session_only": event_type == EVENT["sessionRevoked"] and bool(subject.get("idpSession")),
         }
+        if names["idp_session"] and not names["session_only"] and not names["person"] and not names["email"]:
+            owners = self._owners_of(self._index.by_idp_session(names["idp_session"]))
+            if owners:
+                names["owners"] = owners
         later = time.time() if when is None else when
         removed = self._removing(jti, event_type, lambda: revoke(**names),
                                  lambda: revoke(**names, created_before=later))
