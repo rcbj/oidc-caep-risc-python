@@ -134,7 +134,7 @@ def test_the_default_store_is_sealed_with_a_random_key_and_holds_no_token_or_ide
     for clear in ("AT-1", "RT-1", "ID-AT-1", "browser-1", "alice", "IDP-1", "alice@example.com"):
         assert clear not in dumped
     record = rp.sessions.store.get(rp.sessions.slot("browser-1"))
-    assert set(record) == {"v", "kid", "nonce", "ct", "version"} and record["v"] == 1
+    assert set(record) == {"v", "kid", "nonce", "ct", "version", "generation"} and record["v"] == 1
     assert len(base64.urlsafe_b64decode(record["nonce"] + "==")) == 12
     assert rp.session("browser-1")["access_token"] == "AT-1"
     # Two clients never share the random key.
@@ -832,7 +832,6 @@ def test_the_time_bound_runs_from_the_sets_first_failure_not_each_sessions(monke
         def down(_local_id):
             raise ConnectionError("the store is down")
 
-        rp.forget_session = down
         rp._forget_session_created_by = lambda local_id, when: down(local_id)
         jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub))
         receiver.poll_once()
@@ -971,23 +970,25 @@ def test_a_failed_forget_while_ending_sessions_leaves_the_set_to_be_delivered_ag
         receiver.stop()
         receiver.track(_session("alice-1", "alice", "IDP-A1"))
         rp.remember_session("alice-1", _login("urn:uuid:alice", "IDP-A1"))
-        real = rp.forget_session
+        real = rp._forget_session_created_by
         calls = []
 
-        def flaky(local_id):
+        def flaky(local_id, when):
             calls.append(local_id)
             if len(calls) == 1:
                 raise token_cache.KeyUnavailableError("a key is unavailable")
-            return real(local_id)
+            return real(local_id, when)
 
-        rp.forget_session = flaky
+        rp._forget_session_created_by = flaky
         jti = _deliver(stub, EVENT["sessionRevoked"], {"format": "complex", "user": _alice(stub),
                                                        "session": {"format": "opaque", "id": "IDP-A1"}})
         receiver.poll_once()
         assert jti not in stub["acked"] and jti not in stub["errs"], "neither acknowledged nor reported"
         assert rp.session("alice-1") is not None
+        assert receiver._index.by_idp_session("IDP-A1") == ["alice-1"], "still indexed while it waits"
         receiver.poll_once()  # delivered again: the session is ended again and its tokens go
         assert rp.session("alice-1") is None
+        assert receiver._index.by_idp_session("IDP-A1") == []
         receiver.poll_once()
         assert jti in stub["acked"]
         assert ended == [["alice-1"]], "the callback runs once, after the removals succeed"
@@ -1162,23 +1163,25 @@ def test_a_set_ending_two_sessions_tells_the_callback_of_the_first_when_the_seco
         receiver.stop()
         receiver.track(_session("alice-1", "alice", "IDP-A1"))
         receiver.track(_session("alice-2", "alice", "IDP-A2"))
-        real = rp.forget_session
+        real = rp._forget_session_created_by
         calls = []
 
-        def forget(local_id):
+        def forget(local_id, when):
             calls.append(local_id)
             if len(calls) == 2:  # the second session's removal fails once
                 raise ConnectionError("the store is down")
-            return real(local_id)
+            return real(local_id, when)
 
-        rp.forget_session = forget
+        rp._forget_session_created_by = forget
         jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub))
         receiver.poll_once()
         assert ended == [[calls[0]]], "told of the session removed before the failure"
         assert jti not in stub["acked"] and jti not in stub["errs"]
+        assert receiver._index.by_person("urn:uuid:alice") == [calls[1]], "the one that failed is still indexed"
         receiver.poll_once()
         receiver.poll_once()
         assert ended == [[calls[0]], [calls[1]]]
+        assert receiver._index.by_person("urn:uuid:alice") == []
         assert sorted(calls[:2]) == ["alice-1", "alice-2"]
         assert jti in stub["acked"]
     finally:
@@ -1244,25 +1247,27 @@ def test_a_removal_queued_past_the_bound_tells_the_callback_exactly_once_when_it
         receiver.stop()
         receiver.track(_session("alice-1", "alice", "IDP-A1"))
         rp.remember_session("alice-1", _login("urn:uuid:alice", "IDP-A1"))
-        real = rp.forget_session
+        real = rp._forget_session_created_by
         calls = []
 
-        def forget(local_id):
+        def forget(local_id, when):
             calls.append(local_id)
             if len(calls) == 1:
                 if deleted_before_failing:
-                    real(local_id)  # the entry goes, then the call fails
+                    real(local_id, when)  # the entry goes, then the call fails
                 raise ConnectionError("the store is down")
-            return real(local_id)
+            return real(local_id, when)
 
-        rp.forget_session = forget
+        rp._forget_session_created_by = forget
         jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub))
         receiver.poll_once()
         assert ended == [] and len(receiver._retries) == 1
+        assert receiver._index.by_idp_session("IDP-A1") == ["alice-1"], "still indexed while it waits"
         for _ in range(3):
             receiver.poll_once()
         assert jti in stub["errs"]
         assert ended == [["alice-1"]], "told exactly once"
+        assert receiver._index.by_idp_session("IDP-A1") == []
         assert rp.session("alice-1") is None and len(receiver._retries) == 0
     finally:
         stub["close"]()
@@ -1353,7 +1358,7 @@ def test_a_strict_lookup_reports_each_entry_it_cannot_read_with_its_version():
     with pytest.raises(token_cache.KeyUnavailableError) as raised:
         reader.entries_by("sub", "s", strict=True)
     slot = writer.slot("a")
-    assert raised.value.unreadable == [(slot, store.get(slot)["version"])]
+    assert raised.value.unreadable == [(slot, store.get(slot)["generation"])]
 
 
 
@@ -1363,3 +1368,245 @@ def test_an_account_wide_event_naming_only_a_session_removes_every_entry_of_its_
     _deliver(stub, EVENT["accountDisabled"], {"format": "complex", "session": {"format": "opaque", "id": "IDP-A1"}})
     signals["receiver"].poll_once()
     assert _left(rp_a) == {"bob-1"}, "every sign-in of the person who owns the session"
+
+
+def test_an_event_naming_only_a_session_removes_the_sign_ins_of_its_owner_in_the_receivers_index(signals):
+    from test_ssf import _session
+
+    stub, rp_a, rp_b = signals["stub"], signals["a"], signals["b"]
+    _seed(rp_b)
+    # The receiver knows who owns IDP-A9; the token cache holds no sign-in under it.
+    signals["receiver"].track(_session("L-a9", "alice", "IDP-A9"))
+    _deliver(stub, EVENT["accountDisabled"], {"format": "complex", "session": {"format": "opaque", "id": "IDP-A9"}})
+    signals["receiver"].poll_once()
+    assert _left(rp_a) == {"bob-1"}, "every sign-in of the person who owns the session"
+
+
+def test_a_record_without_a_clear_generation_opens_with_the_sealed_one():
+    store = token_cache.MemoryRecordStore()
+    cache = SealedCache(store, key_provider=token_cache.StaticCacheKeyProvider({"k1": bytes(range(32))}, "k1", bytes(32)),
+                        namespace="t")
+    cache.set("s", {"p": "x"})
+    slot = cache.slot("s")
+    record = dict(store.get(slot))
+    sealed = record.pop("generation")
+    store.set(slot, record)
+    body, _version, generation = cache._read_slot_generation(slot)
+    assert body["entry"] == {"p": "x"} and generation == sealed
+    store.set(slot, dict(record, generation=sealed + 1))
+    assert cache._read_slot_generation(slot)[0] is None, "a clear generation that is not the sealed one: broken"
+
+
+def _split_nodes(retry_sec=None, **options):
+    """A receiver on node a, which holds k2 only, and two nodes sharing its store: b writes
+    under k1 (which a cannot read), c holds both and writes under k2."""
+    stub = _start_transmitter()
+    stub["state"]["dpop"] = True
+    store = _CasStore()
+    a = _rp(store=store, provider=StaticCacheKeyProvider({"k2": KEY_2}, "k2", INDEX), metadata=_metadata(stub["url"], dpop=True))
+    b = _rp(store=store, provider=StaticCacheKeyProvider({"k1": KEY_1, "k2": KEY_2}, "k1", INDEX))
+    c = _rp(store=store, provider=StaticCacheKeyProvider({"k1": KEY_1, "k2": KEY_2}, "k2", INDEX))
+    extra = {} if retry_sec is None else {"token_removal_retry_sec": retry_sec}
+    options.setdefault("on_end_sessions", lambda ids, event: None)
+    receiver = SignalsReceiver(transmitter=stub["url"], relying_party=a,
+                               poll_interval_ms=60_000, log=_Quiet(), **extra, **options)
+    receiver.start()
+    receiver.stop()
+    return stub, store, a, b, c, receiver
+
+
+def _alice_login():
+    return _login("urn:uuid:alice", None, "AT-x", email="alice@example.com")
+
+
+def test_a_revocation_keeps_what_it_cannot_read_and_says_so():
+    _stub, store, a, b, c, _receiver = _split_nodes()
+    b.remember_session("alice-1", _alice_login())
+    c.remember_session("alice-2", _alice_login())  # the listing is now under k2
+    with pytest.raises(token_cache.KeyUnavailableError) as raised:
+        a.sessions.revoke(person="urn:uuid:alice", created_before=time.time() + 60)
+    slot = a.sessions.slot("alice-1")
+    assert raised.value.listings_read is True
+    assert raised.value.unreadable == [(slot, json.loads(store.rows[slot])["generation"])]
+    assert c.session("alice-1") is not None and c.session("alice-2") is None
+
+
+def test_a_judged_revocation_removes_only_the_sign_ins_taken_while_each_is_still_that_sign_in():
+    _stub, store, a, b, c, _receiver = _split_nodes()
+    b.remember_session("alice-1", _alice_login())
+    b.remember_session("alice-2", _alice_login())
+    b.remember_session("alice-3", _alice_login())
+    c.remember_session("alice-0", _alice_login())
+    with pytest.raises(token_cache.KeyUnavailableError) as raised:
+        a.sessions.revoke(person="urn:uuid:alice", created_before=time.time() + 60)
+    judged = raised.value.unreadable
+    cache = b.sessions
+    slot = cache.slot("alice-2")
+    body, version = cache._read_slot(slot)
+    assert cache._cas(slot, version, dict(body, last_used_at=body["last_used_at"] + 1, version=version + 1))  # a touch
+    b.remember_session("alice-3", _alice_login())  # signed in again: a newer sign-in
+    b.remember_session("alice-4", _alice_login())  # listed after the capture
+    c.remember_session("alice-5", _alice_login())  # the listing is under k2 again
+    a.sessions.revoke(person="urn:uuid:alice", created_before=time.time() + 60, judged=judged)
+    assert c.session("alice-1") is None and c.session("alice-2") is None
+    assert c.session("alice-3") is not None and c.session("alice-4") is not None
+
+
+def test_a_revocation_whose_listing_cannot_be_read_fails_and_a_sign_out_still_deletes():
+    _stub, store, a, b, _c, _receiver = _split_nodes()
+    b.remember_session("alice-1", _alice_login())  # the listing too is under k1
+    with pytest.raises(token_cache.KeyUnavailableError) as raised:
+        a.sessions.revoke(person="urn:uuid:alice", judged=[])
+    assert raised.value.listings_read is False
+    a.sessions.delete("alice-1")
+    assert a.sessions.slot("alice-1") not in store.rows, "a sign-out deletes what it cannot read"
+
+
+def test_a_token_removal_judges_what_was_listed_at_its_first_failure():
+    stub, store, a, b, c, receiver = _split_nodes()
+    try:
+        b.remember_session("alice-1", _alice_login())
+        c.remember_session("alice-2", _alice_login())
+        jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub))
+        receiver.poll_once()
+        receiver.poll_once()
+        assert jti not in stub["acked"] and jti not in stub["errs"], "within the bound: delivered again"
+        b.remember_session("alice-3", _alice_login())  # after the first failure
+        c.remember_session("alice-4", _alice_login())
+        receiver._removal_retry_sec = 0
+        for _ in range(3):
+            receiver.poll_once()
+            if len(receiver._retries) == 1:
+                break
+        receiver.poll_once()
+        assert c.session("alice-1") is None, "listed at the first failure: removed"
+        assert c.session("alice-3") is not None, "listed after it: kept"
+        assert len(receiver._retries) == 0
+    finally:
+        stub["close"]()
+
+
+def test_a_token_removal_retry_takes_the_listing_when_it_first_reads_it():
+    stub, store, a, b, c, receiver = _split_nodes(retry_sec=0)
+    try:
+        b.remember_session("alice-1", _alice_login())  # the listing too is under k1
+        _deliver(stub, EVENT["accountDisabled"], _alice(stub))
+        for _ in range(3):
+            receiver.poll_once()
+            if len(receiver._retries) == 1:
+                break
+        receiver.poll_once()
+        assert len(receiver._retries) == 1 and c.session("alice-1") is not None, "pending: nothing is listed"
+        c.remember_session("alice-5", _alice_login())  # the listing is now under k2
+        receiver.poll_once()
+        assert c.session("alice-1") is None and len(receiver._retries) == 0
+    finally:
+        stub["close"]()
+
+
+def test_owners_reach_only_a_revoke_that_takes_them(signals):
+    from test_ssf import _session
+
+    stub, rp_a = signals["stub"], signals["a"]
+    calls = []
+
+    def revoke(person=None, email=None, idp_session=None, session_only=False, created_before=None):
+        calls.append(idp_session)
+        return 0
+
+    rp_a.sessions.revoke = revoke
+    signals["receiver"].track(_session("L-a9", "alice", "IDP-A9"))
+    jti = _deliver(stub, EVENT["accountDisabled"], {"format": "complex", "session": {"format": "opaque", "id": "IDP-A9"}})
+    signals["receiver"].poll_once()
+    signals["receiver"].poll_once()
+    assert calls == ["IDP-A9"] and jti in stub["acked"]
+
+
+def test_owners_found_on_a_first_delivery_reach_a_delivery_again(signals):
+    from test_ssf import _session
+
+    stub, rp_a, rp_b = signals["stub"], signals["a"], signals["b"]
+    _seed(rp_b)
+    real = rp_a.sessions.revoke
+    calls = []
+
+    def flaky(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise ConnectionError("the store is down")
+        return real(**kwargs)
+
+    rp_a.sessions.revoke = flaky
+    signals["receiver"].track(_session("L-a9", "alice", "IDP-A9"))
+    _deliver(stub, EVENT["accountDisabled"], {"format": "complex", "session": {"format": "opaque", "id": "IDP-A9"}})
+    signals["receiver"].poll_once()  # the session ends; the token removal fails
+    assert not signals["receiver"]._index.by_idp_session("IDP-A9")
+    signals["receiver"].poll_once()  # delivered again
+    assert _left(rp_a) == {"bob-1"}
+
+
+def test_a_session_ending_removal_keeps_a_sign_in_made_after_the_event(signals):
+    from test_ssf import _session
+
+    stub, rp_a = signals["stub"], signals["a"]
+    rp_a.remember_session("alice-1", _login("urn:uuid:alice", "IDP-A1", "AT-a1"))
+    signals["receiver"].track(_session("alice-1", "alice", "IDP-A1"))
+    jti = _deliver(stub, EVENT["sessionRevoked"], {"format": "complex", "user": _alice(stub),
+                                                   "session": {"format": "opaque", "id": "IDP-A1"}},
+                   iat=int(time.time()) - 600)
+    signals["receiver"].poll_once()
+    signals["receiver"].poll_once()
+    assert jti in stub["acked"]
+    assert rp_a.session("alice-1") is not None, "signed in ten minutes after the event: kept"
+    assert signals["receiver"]._index.by_idp_session("IDP-A1") == ["alice-1"]
+
+
+def test_a_session_ending_removal_keeps_what_it_cannot_read_and_the_set_comes_again():
+    from test_ssf import _session
+
+    stub, store, a, b, c, receiver = _split_nodes()
+    try:
+        b.remember_session("alice-1", _login("urn:uuid:alice", "IDP-A1", "AT-a1"))  # under k1
+        receiver.track(_session("alice-1", "alice", "IDP-A1"))
+        jti = _deliver(stub, EVENT["sessionRevoked"], {"format": "complex", "user": _alice(stub),
+                                                       "session": {"format": "opaque", "id": "IDP-A1"}})
+        receiver.poll_once()
+        receiver.poll_once()
+        assert jti not in stub["acked"] and jti not in stub["errs"], "delivered again"
+        assert c.session("alice-1") is not None, "kept: it cannot be read here"
+        assert receiver._index.by_idp_session("IDP-A1") == ["alice-1"]
+    finally:
+        stub["close"]()
+
+
+
+@pytest.mark.parametrize("again", [False, True])
+def test_past_the_bound_a_session_removal_deletes_the_unread_sign_in_it_took_and_keeps_a_newer_one(again):
+    from test_ssf import _session
+
+    ended = []
+    stub, store, a, b, c, receiver = _split_nodes(retry_sec=0, remove_tokens_on=[],
+                                                  on_end_sessions=lambda ids, event: ended.extend(ids))
+    try:
+        b.remember_session("alice-1", _login("urn:uuid:alice", "IDP-A1", "AT-a1"))  # under k1
+        receiver.track(_session("alice-1", "alice", "IDP-A1"))
+        _deliver(stub, EVENT["sessionRevoked"], {"format": "complex", "user": _alice(stub),
+                                                 "session": {"format": "opaque", "id": "IDP-A1"}})
+        for _ in range(3):
+            receiver.poll_once()
+            if len(receiver._retries) == 1:
+                break
+        assert len(receiver._retries) == 1 and receiver._index.by_idp_session("IDP-A1") == ["alice-1"]
+        if again:
+            b.remember_session("alice-1", _login("urn:uuid:alice", "IDP-A1", "AT-a2"))  # signed in again
+        receiver.poll_once()
+        assert len(receiver._retries) == 0
+        if again:
+            assert c.session("alice-1") is not None and ended == [], "a newer sign-in: kept, not reported"
+            assert receiver._index.by_idp_session("IDP-A1") == ["alice-1"]
+        else:
+            assert c.session("alice-1") is None and ended == ["alice-1"]
+            assert receiver._index.by_idp_session("IDP-A1") == []
+    finally:
+        stub["close"]()
+

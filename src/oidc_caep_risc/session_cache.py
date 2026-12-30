@@ -10,9 +10,11 @@ before, over a backing SessionTokenStore that holds only sealed records under ha
 import logging
 
 from .token_cache import (
+    _CAS_ATTEMPTS,
     KeyUnavailableError,
     MemoryRecordStore,
     SealedCache,
+    index_slot,
     warn_once,
 )
 
@@ -89,40 +91,95 @@ class SessionTokenCache(SealedCache, SessionTokenStore):
                          idle_timeout_ms=idle_timeout_ms, absolute_lifetime_ms=absolute_lifetime_ms,
                          index=_index_names, clock=clock)
 
-    def revoke(self, person=None, email=None, idp_session=None, session_only=False, created_before=None):
+    def revoke(self, person=None, email=None, idp_session=None, session_only=False, created_before=None,
+               owners=(), judged=None):
         """Removes the entries a Shared Signals subject names; returns the count.
 
         With idp_session and session_only (CAEP session-revoked naming a session), only the
         entries of that provider session. Otherwise every entry of the person and of the email,
         and of the provider session when one is named. Naming only a provider session (an
         account-wide event), every entry of the people who own that session's entries, and the
-        session's own when no owner is found. With created_before (seconds since the epoch), only
-        the entries signed in at or before it.
+        session's own when no owner is found; owners adds the people the caller knows own it.
+        With created_before (seconds since the epoch), only the entries signed in at or before it.
+
+        An entry under a key this process does not hold is kept: every pass still runs, and
+        KeyUnavailableError is raised at the end carrying .unreadable (a (slot, generation) pair
+        for each such entry) and .listings_read (False when a listing itself could not be read).
+        judged is such a list, taken earlier: each of those entries that is still the same
+        sign-in (its generation) is deleted without being read, and an entry that cannot be
+        read and is not on it is kept and is no failure. A listing that cannot be read is always
+        a failure. A sign-out (delete()) still deletes what it cannot read.
         """
-        if idp_session and session_only:
-            return self.remove_by("sid", idp_session, created_before=created_before)
         passes = []
-        if idp_session:
+        listings_read = True
+        if idp_session and session_only:
             passes.append(("sid", idp_session))
-        if idp_session and not person and not email:
-            for entry in self.entries_by("sid", idp_session):
-                owner = entry.get("subject") if isinstance(entry, dict) else None
-                if owner and ("sub", owner) not in passes:
-                    passes.append(("sub", owner))
-        if person:
-            passes.append(("sub", person))
-        if email:
-            passes.append(("email", str(email).lower()))
-        # Every pass runs: an entry (or a listing) under a key this process does not hold stops
-        # neither the rest of its pass nor the later ones, and KeyUnavailableError is raised once
-        # at the end, so a caller retrying the revocation knows it is not finished.
-        removed = 0
-        unknown = None
+        else:
+            if idp_session:
+                passes.append(("sid", idp_session))
+            if idp_session and not person and not email:
+                # The owners are those of the session's entries here, and those the caller knows
+                # of (a Shared Signals receiver passes the owners of the session in its own index).
+                try:
+                    found = [entry.get("subject") for entry in self.entries_by("sid", idp_session)
+                             if isinstance(entry, dict)]
+                except KeyUnavailableError:
+                    found = []
+                    listings_read = False
+                for owner in [*found, *(owners or ())]:
+                    if owner and ("sub", str(owner)) not in passes:
+                        passes.append(("sub", str(owner)))
+            if person:
+                passes.append(("sub", person))
+            if email:
+                passes.append(("email", str(email).lower()))
+        taken = None if judged is None else {slot: generation for slot, generation in judged}
+        removed, unreadable, pending, seen = 0, [], 0, set()
         for kind, value in passes:
             try:
-                removed += self.remove_by(kind, value, created_before=created_before)
-            except KeyUnavailableError as err:
-                unknown = err
-        if unknown is not None:
-            raise unknown
+                slots = self.slots_for(kind, value)
+            except KeyUnavailableError:
+                listings_read = False
+                continue
+            for slot in slots:
+                outcome, generation = self._revoke_slot(kind, value, slot, created_before, taken)
+                if outcome == "removed":
+                    removed += 1
+                elif outcome == "unreadable" and slot not in seen:
+                    seen.add(slot)
+                    unreadable.append((slot, generation))
+                elif outcome == "pending":
+                    pending += 1
+        if not listings_read or pending or (taken is None and unreadable):
+            err = KeyUnavailableError("the revocation could not read every entry or listing it names")
+            err.unreadable = unreadable
+            err.listings_read = listings_read
+            err.removed = removed
+            raise err
         return removed
+
+    def _revoke_slot(self, kind, value, slot, created_before, taken):
+        """(outcome, generation) for one listed entry of a revocation: "removed", "kept" (newer,
+        gone, or unreadable and not judged), "unreadable" (not judged yet) or "pending" (it kept
+        changing)."""
+        for _ in range(_CAS_ATTEMPTS):
+            body, version, generation = self._read_slot_generation(slot)
+            if body is None and version is None:
+                if self.store.get(slot) is not None:
+                    continue  # written meanwhile: read again
+                self._edit_index(index_slot(self._provider, kind, str(value)), remove=slot, name=(kind, str(value)))
+                return "kept", None
+            if body is None:
+                if taken is None:
+                    return "unreadable", generation
+                if slot not in taken or taken[slot] != generation:
+                    return "kept", generation  # listed later, or a newer sign-in
+                if self._cas(slot, version, None):
+                    return "removed", generation
+                continue
+            if created_before is not None and int(float(body.get("created_at") or 0)) > float(created_before):
+                return "kept", generation
+            if self._cas(slot, version, None):
+                self._unlist(slot, body.get("entry"))
+                return "removed", generation
+        return "pending", None
