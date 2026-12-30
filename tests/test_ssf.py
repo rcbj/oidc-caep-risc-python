@@ -485,7 +485,7 @@ def test_an_account_wide_event_naming_only_a_session_ends_every_session_of_its_o
         own["close"]()
 
 
-@pytest.mark.parametrize("verified", [True, False, None])
+@pytest.mark.parametrize("verified", [True, False, None, "true", 1])
 def test_an_email_is_matched_only_when_verified(verified):
     from oidc_caep_risc import tracked_from_login
 

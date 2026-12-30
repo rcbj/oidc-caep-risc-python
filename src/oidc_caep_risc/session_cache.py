@@ -166,8 +166,7 @@ class SessionTokenCache(SealedCache, SessionTokenStore):
             body, version, generation = self._read_slot_generation(slot)
             if body is None and version is None:
                 if self.store.get(slot) is not None:
-                    # A record that could not be judged at all: kept, like one it cannot read.
-                    return ("unreadable" if taken is None else "kept"), None
+                    continue  # written meanwhile: read again
                 self._edit_index(index_slot(self._provider, kind, str(value)), remove=slot, name=(kind, str(value)))
                 return "kept", None
             if body is None:

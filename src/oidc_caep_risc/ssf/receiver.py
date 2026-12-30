@@ -14,7 +14,8 @@ from ..backchannel import send
 from ..discovery import well_known_urls
 from ..errors import OidcError
 from ..pep import POLICIES_CHANGED_EVENT, application_of, stream_state, wants_events
-from ..token_cache import KeyUnavailableError
+from ..token_cache import _CAS_ATTEMPTS as CAS_ATTEMPTS
+from ..token_cache import CacheContentionError, KeyUnavailableError
 from .events import DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_TOKEN_REMOVING_EVENTS, EVENT, subject_of
 from .jws import verify_compact_jws
 from .session_index import MemorySessionIndex
@@ -655,10 +656,11 @@ class SignalsReceiver:
                         # the SET delivered again finds it and ends it again.
                         ended = True
                         if self._rp is not None:
+                            cell = {"listed": None, "lost": False}
                             outcome = self._removing(
                                 jti, event_type,
-                                lambda local_id=local_id: self._rp._forget_session_created_by(local_id, when),
-                                lambda local_id=local_id: self._retried_forget(local_id, when, event),
+                                lambda local_id=local_id, cell=cell: self._forget_first(jti, local_id, when, cell),
+                                lambda local_id=local_id, cell=cell: self._retried_forget(local_id, when, event, cell),
                             )
                             ended = outcome is not _QUEUED and bool(outcome)
                         if not ended:
@@ -710,12 +712,57 @@ class SignalsReceiver:
         except Exception as err:
             self._log.error(f"ssf: onEndSessions threw for {event['type']} (SET {event['jti']} is still acknowledged): {err}")
 
-    def _retried_forget(self, local_id, when, event):
-        """A local retry of a session's removal; the callback is told once no entry made by the
-        SET's time remains (removed now, or already gone), and not when a newer sign-in is kept."""
-        if self._rp._forget_session_created_by(local_id, when):
+    def _forget_first(self, jti, local_id, when, cell):
+        """The removal of an ended session's tokens, with the event's cut-off. When it fails, the
+        generation of the entry (a sign-in it cannot read) is taken, at the event's first failure,
+        for a local retry to judge."""
+        try:
+            return self._rp._forget_session_created_by(local_id, when)
+        except Exception as err:
+            pairs = None
+            reader = getattr(getattr(self._rp, "sessions", None), "_read_slot_generation", None)
+            if isinstance(err, KeyUnavailableError) and callable(reader):
+                slot = self._rp.sessions.slot(local_id)
+                _body, version, generation = reader(slot)
+                pairs = None if version is None else [(slot, generation)]
+            cell["listed"], cell["lost"], _unlogged = self._windows.listed(
+                jti, ("session", local_id), pairs, time.time())
+            raise
+
+    def _retried_forget(self, local_id, when, event, cell=None):
+        """A local retry of a session's removal. An entry this process cannot read is deleted
+        only while it is still the sign-in taken at the first failure (its generation); a newer
+        sign-in is kept and the retry ends. The session is unindexed, its Remove Subject sent and
+        the callback told only when its entry was removed or is already gone."""
+        try:
+            done = self._rp._forget_session_created_by(local_id, when)
+        except KeyUnavailableError:
+            taken = (cell or {}).get("listed")
+            if not taken:
+                raise  # nothing was taken: kept, until its deadline
+            done = self._drop_unread_session(local_id, when, taken[0][0], taken[0][1])
+        if done:
             self._unindex(local_id)
             self._tell_ended([local_id], event)
+
+    def _drop_unread_session(self, local_id, when, slot, generation):
+        """Deletes the entry by compare-and-set while it still holds generation. True when it
+        was removed or is gone, False when a newer sign-in holds the slot."""
+        cache = self._rp.sessions
+        for _ in range(CAS_ATTEMPTS):
+            with self._rp._session_lock(local_id):
+                body, version, now = cache._read_slot_generation(slot)
+                if cache.store.get(slot) is None:
+                    return True
+                if body is None:
+                    if now != generation:
+                        return False
+                    if cache._cas(slot, version, None):
+                        return True
+                    continue
+            # It can be read now: the cut-off judges it.
+            return self._rp._forget_session_created_by(local_id, when)
+        raise CacheContentionError("the session's entry kept changing while it was being removed")
 
     def _unindex(self, local_id):
         """Takes an ended session out of the index, with the Remove Subject call it owes."""
