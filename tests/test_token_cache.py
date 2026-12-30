@@ -1348,7 +1348,8 @@ def test_a_strict_lookup_reports_each_entry_it_cannot_read_with_its_version():
     writer.set("a", {"sub": "s"})
     reader = SealedCache(store, key_provider=token_cache.StaticCacheKeyProvider({"k2": every["k2"]}, "k2", bytes(32)),
                          namespace="t", index=index)
-    reader.set("b", {"sub": "s"})  # the listing is last written under k2, so it reads
+    SealedCache(store, key_provider=token_cache.StaticCacheKeyProvider(every, "k2", bytes(32)),
+                namespace="t", index=index).set("b", {"sub": "s"})  # the listing is now under k2
     with pytest.raises(token_cache.KeyUnavailableError) as raised:
         reader.entries_by("sub", "s", strict=True)
     slot = writer.slot("a")
