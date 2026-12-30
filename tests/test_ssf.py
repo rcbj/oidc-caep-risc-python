@@ -158,13 +158,13 @@ def _start_transmitter():
     }
 
 
-def _deliver(stub, event_type, sub_id, extra=None, key=None, aud=None, iss=None):
+def _deliver(stub, event_type, sub_id, extra=None, key=None, aud=None, iss=None, iat=None):
     jti = str(uuid.uuid4())
     payload = {
         "iss": iss or stub["url"],
         "aud": aud or "my-app",
         "jti": jti,
-        "iat": int(time.time()),
+        "iat": int(time.time()) if iat is None else iat,
         "sub_id": sub_id,
         "events": {event_type: {"event_timestamp": 1, **(extra or {})}},
     }
