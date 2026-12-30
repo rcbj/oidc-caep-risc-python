@@ -50,6 +50,13 @@ class MemorySessionIndex:
         with self._lock:
             return self._sessions.pop(local_id, None)
 
+    def peek(self, local_id):
+        """A copy of the indexed session, or None. Nothing is removed. A replacement index may
+        leave it out: an event naming only a provider session then ends that session's own."""
+        with self._lock:
+            found = self._sessions.get(local_id)
+            return None if found is None else dict(found)
+
     def live(self):
         """The sessions still in force, oldest first."""
         with self._lock:
@@ -100,9 +107,12 @@ def _stamp(value):
 
 
 def tracked_from_login(local_id, login, expires_at=None):
-    """What an OpenID Connect sign-in says about the session, for the index."""
+    """What an OpenID Connect sign-in says about the session, for the index. The email is
+    recorded only when the ID token's claims carry email_verified true, so an event naming an
+    email never ends the session of someone who merely claimed it."""
     session = {"local_id": local_id, "person": login.get("subject")}
-    if login.get("email"):
+    claims = login.get("claims") if isinstance(login.get("claims"), dict) else {}
+    if isinstance(login.get("email"), str) and login["email"] and claims.get("email_verified") is True:
         session["email"] = login["email"]
     if login.get("sid"):
         session["idp_session"] = login["sid"]

@@ -165,6 +165,12 @@ def _start_provider():
         "expires_in": 300,
         "token_type": None,
         "refresh_fails": False,
+        # Pads access tokens with filler to this many characters, the size of a real post-quantum JWT.
+        "access_token_length": 0,
+        # UserInfo reads the request and answers this status, as a server that refuses it does.
+        "userinfo_status": None,
+        # The Authorization and DPoP headers of every UserInfo request, as they arrived.
+        "userinfo_headers": [],
         # Outbound: a callable that encrypts the ID token and UserInfo JWT to the client, and
         # the client's public JWKs that verify a private_key_jwt assertion of any algorithm.
         "encrypt": None,
@@ -209,7 +215,7 @@ def _start_provider():
         return doc
 
     def token_for(row, proof=None):
-        access_token = os.urandom(16).hex()
+        access_token = os.urandom(16).hex().ljust(stub["access_token_length"], "x")
         refresh_token = os.urandom(16).hex()
         now = int(time.time())
         payload = {
@@ -304,6 +310,9 @@ def _start_provider():
                 return self._json(200, {"keys": [_JWK]})
             if path == "/userinfo":
                 authorization = self.headers.get("authorization") or ""
+                stub["userinfo_headers"].append((authorization, self.headers.get("dpop") or ""))
+                if stub["userinfo_status"]:
+                    return self._json(stub["userinfo_status"], {"error": "refused"})
                 scheme, _, token = authorization.partition(" ")
                 claims = access.get(token.strip())
                 if not claims:
