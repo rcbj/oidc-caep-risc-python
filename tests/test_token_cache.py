@@ -971,16 +971,16 @@ def test_a_failed_forget_while_ending_sessions_leaves_the_set_to_be_delivered_ag
         receiver.stop()
         receiver.track(_session("alice-1", "alice", "IDP-A1"))
         rp.remember_session("alice-1", _login("urn:uuid:alice", "IDP-A1"))
-        real = rp.forget_session
+        real = rp._forget_session_created_by
         calls = []
 
-        def flaky(local_id):
+        def flaky(local_id, when):
             calls.append(local_id)
             if len(calls) == 1:
                 raise token_cache.KeyUnavailableError("a key is unavailable")
-            return real(local_id)
+            return real(local_id, when)
 
-        rp.forget_session = flaky
+        rp._forget_session_created_by = flaky
         jti = _deliver(stub, EVENT["sessionRevoked"], {"format": "complex", "user": _alice(stub),
                                                        "session": {"format": "opaque", "id": "IDP-A1"}})
         receiver.poll_once()
@@ -1162,16 +1162,16 @@ def test_a_set_ending_two_sessions_tells_the_callback_of_the_first_when_the_seco
         receiver.stop()
         receiver.track(_session("alice-1", "alice", "IDP-A1"))
         receiver.track(_session("alice-2", "alice", "IDP-A2"))
-        real = rp.forget_session
+        real = rp._forget_session_created_by
         calls = []
 
-        def forget(local_id):
+        def forget(local_id, when):
             calls.append(local_id)
             if len(calls) == 2:  # the second session's removal fails once
                 raise ConnectionError("the store is down")
-            return real(local_id)
+            return real(local_id, when)
 
-        rp.forget_session = forget
+        rp._forget_session_created_by = forget
         jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub))
         receiver.poll_once()
         assert ended == [[calls[0]]], "told of the session removed before the failure"
@@ -1244,18 +1244,18 @@ def test_a_removal_queued_past_the_bound_tells_the_callback_exactly_once_when_it
         receiver.stop()
         receiver.track(_session("alice-1", "alice", "IDP-A1"))
         rp.remember_session("alice-1", _login("urn:uuid:alice", "IDP-A1"))
-        real = rp.forget_session
+        real = rp._forget_session_created_by
         calls = []
 
-        def forget(local_id):
+        def forget(local_id, when):
             calls.append(local_id)
             if len(calls) == 1:
                 if deleted_before_failing:
-                    real(local_id)  # the entry goes, then the call fails
+                    real(local_id, when)  # the entry goes, then the call fails
                 raise ConnectionError("the store is down")
-            return real(local_id)
+            return real(local_id, when)
 
-        rp.forget_session = forget
+        rp._forget_session_created_by = forget
         jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub))
         receiver.poll_once()
         assert ended == [] and len(receiver._retries) == 1
