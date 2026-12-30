@@ -162,10 +162,16 @@ class SessionTokenCache(SealedCache, SessionTokenStore):
         """(outcome, generation) for one listed entry of a revocation: "removed", "kept" (newer,
         gone, or unreadable and not judged), "unreadable" (not judged yet) or "pending" (it kept
         changing)."""
+        undecided = None
         for _ in range(_CAS_ATTEMPTS):
             body, version, generation = self._read_slot_generation(slot)
             if body is None and version is None:
-                if self.store.get(slot) is not None:
+                record = self.store.get(slot)
+                if record is not None:
+                    if record == undecided:
+                        # The same record twice: one this process cannot judge, kept.
+                        return ("unreadable" if taken is None else "kept"), None
+                    undecided = record
                     continue  # written meanwhile: read again
                 self._edit_index(index_slot(self._provider, kind, str(value)), remove=slot, name=(kind, str(value)))
                 return "kept", None

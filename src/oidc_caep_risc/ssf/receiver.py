@@ -737,7 +737,14 @@ class SignalsReceiver:
         try:
             done = self._rp._forget_session_created_by(local_id, when)
         except KeyUnavailableError:
-            taken = (cell or {}).get("listed")
+            cell = cell if cell is not None else {"listed": None, "lost": True}
+            if not cell.get("listed") and not cell.get("lost"):
+                # The first failure had nothing to take (a store error): the first retry that
+                # meets the entry it cannot read takes its generation, as a token removal does.
+                _body, version, generation = self._rp.sessions._read_slot_generation(self._rp.sessions.slot(local_id))
+                if version is not None:
+                    cell["listed"] = [(self._rp.sessions.slot(local_id), generation)]
+            taken = cell.get("listed")
             if not taken:
                 raise  # nothing was taken: kept, until its deadline
             done = self._drop_unread_session(local_id, when, taken[0][0], taken[0][1])
@@ -758,6 +765,8 @@ class SignalsReceiver:
                     if now != generation:
                         return False
                     if cache._cas(slot, version, None):
+                        with self._rp._session_locks_guard:
+                            self._rp._session_locks.pop(local_id, None)
                         return True
                     continue
             # It can be read now: the cut-off judges it.
