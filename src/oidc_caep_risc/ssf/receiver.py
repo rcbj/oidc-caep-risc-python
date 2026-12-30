@@ -648,24 +648,23 @@ class SignalsReceiver:
                 removed = []
                 try:
                     for local_id in sessions:
-                        # The cached tokens go first: when that fails the session stays in the
-                        # index, so the SET delivered again finds it and ends it again.
-                        queued = False
+                        # The cached tokens go first, with the event's cut-off: a sign-in made
+                        # after the event is kept, and one this process cannot read is kept and
+                        # fails (pending, or past the bound a local retry). The session leaves
+                        # the index only once its tokens were removed or are already gone, so
+                        # the SET delivered again finds it and ends it again.
+                        ended = True
                         if self._rp is not None:
-                            queued = self._removing(
+                            outcome = self._removing(
                                 jti, event_type,
-                                lambda local_id=local_id: self._rp.forget_session(local_id),
+                                lambda local_id=local_id: self._rp._forget_session_created_by(local_id, when),
                                 lambda local_id=local_id: self._retried_forget(local_id, when, event),
-                            ) is _QUEUED
-                        with self._added_lock:
-                            gone = self._index.remove(local_id)
-                            if gone is not None:
-                                try:
-                                    self._subject_gone(gone)
-                                except Exception as err:
-                                    self._note(f"ssf: Remove Subject failed: {err}")
-                        if not queued:
-                            removed.append(local_id)
+                            )
+                            ended = outcome is not _QUEUED and bool(outcome)
+                        if not ended:
+                            continue
+                        self._unindex(local_id)
+                        removed.append(local_id)
                 finally:
                     self._tell_ended(removed, event)
             if self._rp is not None and event_type in self._remove_on:
@@ -715,7 +714,18 @@ class SignalsReceiver:
         """A local retry of a session's removal; the callback is told once no entry made by the
         SET's time remains (removed now, or already gone), and not when a newer sign-in is kept."""
         if self._rp._forget_session_created_by(local_id, when):
+            self._unindex(local_id)
             self._tell_ended([local_id], event)
+
+    def _unindex(self, local_id):
+        """Takes an ended session out of the index, with the Remove Subject call it owes."""
+        with self._added_lock:
+            gone = self._index.remove(local_id)
+            if gone is not None:
+                try:
+                    self._subject_gone(gone)
+                except Exception as err:
+                    self._note(f"ssf: Remove Subject failed: {err}")
 
     def _retry_lifetime(self):
         cache = getattr(self._rp, "sessions", None)

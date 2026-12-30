@@ -134,7 +134,7 @@ class SessionTokenCache(SealedCache, SessionTokenStore):
             if email:
                 passes.append(("email", str(email).lower()))
         taken = None if judged is None else {slot: generation for slot, generation in judged}
-        removed, unreadable, pending = 0, [], 0
+        removed, unreadable, pending, seen = 0, [], 0, set()
         for kind, value in passes:
             try:
                 slots = self.slots_for(kind, value)
@@ -145,7 +145,8 @@ class SessionTokenCache(SealedCache, SessionTokenStore):
                 outcome, generation = self._revoke_slot(kind, value, slot, created_before, taken)
                 if outcome == "removed":
                     removed += 1
-                elif outcome == "unreadable" and slot not in [one for one, _gen in unreadable]:
+                elif outcome == "unreadable" and slot not in seen:
+                    seen.add(slot)
                     unreadable.append((slot, generation))
                 elif outcome == "pending":
                     pending += 1
@@ -164,6 +165,9 @@ class SessionTokenCache(SealedCache, SessionTokenStore):
         for _ in range(_CAS_ATTEMPTS):
             body, version, generation = self._read_slot_generation(slot)
             if body is None and version is None:
+                if self.store.get(slot) is not None:
+                    # A record that could not be judged at all: kept, like one it cannot read.
+                    return ("unreadable" if taken is None else "kept"), None
                 self._edit_index(index_slot(self._provider, kind, str(value)), remove=slot, name=(kind, str(value)))
                 return "kept", None
             if body is None:

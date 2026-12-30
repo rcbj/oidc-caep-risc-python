@@ -1537,3 +1537,37 @@ def test_owners_found_on_a_first_delivery_reach_a_delivery_again(signals):
     assert not signals["receiver"]._index.by_idp_session("IDP-A9")
     signals["receiver"].poll_once()  # delivered again
     assert _left(rp_a) == {"bob-1"}
+
+
+def test_a_session_ending_removal_keeps_a_sign_in_made_after_the_event(signals):
+    from test_ssf import _session
+
+    stub, rp_a = signals["stub"], signals["a"]
+    rp_a.remember_session("alice-1", _login("urn:uuid:alice", "IDP-A1", "AT-a1"))
+    signals["receiver"].track(_session("alice-1", "alice", "IDP-A1"))
+    jti = _deliver(stub, EVENT["sessionRevoked"], {"format": "complex", "user": _alice(stub),
+                                                   "session": {"format": "opaque", "id": "IDP-A1"}},
+                   iat=int(time.time()) - 600)
+    signals["receiver"].poll_once()
+    signals["receiver"].poll_once()
+    assert jti in stub["acked"]
+    assert rp_a.session("alice-1") is not None, "signed in ten minutes after the event: kept"
+    assert signals["receiver"]._index.by_idp_session("IDP-A1") == ["alice-1"]
+
+
+def test_a_session_ending_removal_keeps_what_it_cannot_read_and_the_set_comes_again():
+    from test_ssf import _session
+
+    stub, store, a, b, c, receiver = _split_nodes()
+    try:
+        b.remember_session("alice-1", _login("urn:uuid:alice", "IDP-A1", "AT-a1"))  # under k1
+        receiver.track(_session("alice-1", "alice", "IDP-A1"))
+        jti = _deliver(stub, EVENT["sessionRevoked"], {"format": "complex", "user": _alice(stub),
+                                                       "session": {"format": "opaque", "id": "IDP-A1"}})
+        receiver.poll_once()
+        receiver.poll_once()
+        assert jti not in stub["acked"] and jti not in stub["errs"], "delivered again"
+        assert c.session("alice-1") is not None, "kept: it cannot be read here"
+        assert receiver._index.by_idp_session("IDP-A1") == ["alice-1"]
+    finally:
+        stub["close"]()
