@@ -52,6 +52,7 @@ jobs:
             printf -- '---\ntitle: %s\n---\n\n' "${GITHUB_REPOSITORY#*/}"
             sed -e 's#](docs/remote-pep\.md#](remote-pep.md#g' \
                 -e 's#](docs/algorithms\.md#](algorithms.md#g' \
+                -e 's#](docs/token-cache\.md#](token-cache.md#g' \
                 -e "s#](\.github/#](${BLOB}/.github/#g" \
                 README.md
           } > _site_src/index.md

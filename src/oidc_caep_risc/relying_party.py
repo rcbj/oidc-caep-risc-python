@@ -21,7 +21,8 @@ from .errors import OidcError
 from .id_token import fetch_jwks, validate_id_token
 from .backchannel import send
 from .pkce import code_challenge_s256, random_token
-from .session_cache import MemorySessionTokenStore
+from .session_cache import SessionTokenCache
+from .token_cache import REDACTED, TokenSet, redact
 
 _FRONT = ("access_token", "id_token", "refresh_token", "token_type")
 
@@ -66,7 +67,7 @@ def _form_body(pairs):
 class RelyingParty:
     """A confidential OpenID Connect client. Build it with from_file or create."""
 
-    def __init__(self, config, metadata, key=None, session_store=None):
+    def __init__(self, config, metadata, key=None, session_store=None, cache_key_provider=None):
         config = apply_defaults(config)
         self.config = config
         self.metadata = metadata
@@ -91,7 +92,7 @@ class RelyingParty:
         self._client_credentials_lock = threading.Lock()
         self._use_par = _par_decision(config["par"], metadata)
         self._dpop = _dpop_key(config, metadata)
-        self.sessions = session_store if session_store is not None else MemorySessionTokenStore()
+        self.sessions = _session_cache(session_store, cache_key_provider, config)
         self._session_locks = {}
         self._session_locks_guard = threading.Lock()
         from .pep import build as build_pep
@@ -143,12 +144,18 @@ class RelyingParty:
         return self._dpop
 
     @classmethod
-    def from_file(cls, path, session_store=None):
-        """Reads a configuration file, discovers the provider, and returns a client."""
-        return cls.create(read_config_file(path), session_store=session_store)
+    def from_file(cls, path, session_store=None, cache_key_provider=None):
+        """Reads a configuration file, discovers the provider, and returns a client.
+
+        session_store: a SessionTokenStore shared by processes (default: this process's memory).
+        cache_key_provider: the CacheKeyProvider that seals its entries (default: a random key
+        for the memory store; none, with one warning, for a store you supply). See
+        docs/token-cache.md.
+        """
+        return cls.create(read_config_file(path), session_store=session_store, cache_key_provider=cache_key_provider)
 
     @classmethod
-    def create(cls, config, session_store=None):
+    def create(cls, config, session_store=None, cache_key_provider=None):
         """Discovers the provider (or uses metadata already loaded) and returns a client.
 
         The same defaults and rules apply as for from_file (apply_defaults).
@@ -185,7 +192,7 @@ class RelyingParty:
         if challenges and "S256" not in challenges:
             raise OidcError("discovery", "the provider does not advertise PKCE S256")
         key = load_signing_key(config["privateKeyPem"], config.get("privateKeyAlg")) if config.get("privateKeyPem") else None
-        return cls(config, metadata, key, session_store=session_store)
+        return cls(config, metadata, key, session_store=session_store, cache_key_provider=cache_key_provider)
 
     def tls(self):
         """PEM trust anchors for calls to this provider, when the configuration named one."""
@@ -245,8 +252,8 @@ class RelyingParty:
                 "client_id": self.config["clientId"],
                 "request_uri": request_uri,
             })
-            return {**transaction, "url": url}
-        return {**transaction, "url": _with_query(self.metadata["authorization_endpoint"], params)}
+            return AuthorizationTransaction({**transaction, "url": url})
+        return AuthorizationTransaction({**transaction, "url": _with_query(self.metadata["authorization_endpoint"], params)})
 
     def complete(self, callback, transaction, session_id=None):
         """Exchanges the code from the redirect URI. A code is accepted once.
@@ -330,17 +337,17 @@ class RelyingParty:
         """
         cached = self._client_credentials
         if cached and cached["scope"] == scope and cached["until"] > time.time():
-            return dict(cached["token"])
+            return TokenSet(cached["token"])
         with self._client_credentials_lock:
             now = time.time()
             cached = self._client_credentials
             if cached and cached["scope"] == scope and cached["until"] > now:
-                return dict(cached["token"])
+                return TokenSet(cached["token"])
             tokens = self._token({"grant_type": "client_credentials", "scope": scope})
             token = _credentials_from(tokens)
             until = token["expires_at"] - 30 if token.get("expires_at") else now + 60
             self._client_credentials = {"scope": scope, "token": token, "until": until}
-            return dict(token)
+            return TokenSet(token)
 
     def remember_session(self, session_id, login):
         """Keeps a completed sign-in's tokens under session_id in the session cache."""
@@ -361,8 +368,25 @@ class RelyingParty:
         with self._session_lock(session_id):
             self._forget_held(session_id)
 
-    def _forget_held(self, session_id):
-        self.sessions.delete(session_id)
+    def _forget_session_created_by(self, session_id, when):
+        """forget_session(), only while the entry was signed in at or before when (seconds since
+        the epoch): a local retry of a Shared Signals removal never ends a later sign-in. True
+        when no such entry remains (removed now, or already gone); False only when a newer
+        sign-in is kept."""
+        with self._session_lock(session_id):
+            removed = self.sessions.delete_if_created_by(session_id, when)
+            if removed:
+                with self._session_locks_guard:
+                    self._session_locks.pop(session_id, None)
+                return True
+            return self.sessions.store.get(self.sessions.slot(session_id)) is None
+
+    def _forget_held(self, session_id, version=None):
+        """Removes the session's tokens; with version, only while the entry still holds it."""
+        if version is None:
+            self.sessions.delete(session_id)
+        else:
+            self.sessions.delete_version(session_id, version)
         with self._session_locks_guard:
             self._session_locks.pop(session_id, None)
 
@@ -374,35 +398,71 @@ class RelyingParty:
         """A valid access token for a session: {access_token, token_type, expires_at}.
 
         The cached one while it has more than 30 seconds left; otherwise one obtained with the
-        refresh token (with a DPoP proof when DPoP is in use), and the cache is updated. A failed
-        refresh, or no refresh token, removes the entry and raises OidcError.
+        refresh token (with a DPoP proof when DPoP is in use), and the cache is updated. An
+        invalid_grant answer, or no refresh token, removes the entry and raises OidcError; any
+        other failed refresh (a network error, a 5xx) keeps the entry and raises.
+
+        One refresh per session at a time in this process; callers that arrive meanwhile wait
+        and get its result. The write-back is a compare-and-set against the entry that was read:
+        when another process rotated the tokens first, theirs are used; when the session was
+        signed out or revoked meanwhile, nothing is written back. An invalid_grant answer is
+        checked once against the store for a rotation done elsewhere before the session ends.
         """
         with self._session_lock(session_id):
-            login = self.sessions.get(session_id)
+            login, version = self.sessions.read(session_id)
             if not login:
                 raise OidcError("validation", "there is no signed-in session with that identifier")
-            expires_at = login.get("expires_at")
-            if expires_at is None or float(expires_at) - time.time() > SESSION_TOKEN_MIN_TTL_SEC:
+            if _fresh(login):
                 return _token_view(login)
-            if not login.get("refresh_token"):
-                self._forget_held(session_id)
+            sent = login.get("refresh_token")
+            if not sent:
+                self._forget_held(session_id, version)
                 raise OidcError("protocol", "the session's access token has expired and there is no refresh token")
             try:
-                refreshed = self.refresh(login["refresh_token"], previous=login)
+                refreshed = self.refresh(sent, previous=login)
             except OidcError as err:
-                self._forget_held(session_id)
+                if err.oauth_error != "invalid_grant":
+                    # A network failure, a 5xx or another refusal says nothing about the refresh
+                    # token: the session is kept, and the caller may try again.
+                    raise OidcError(
+                        "protocol",
+                        "the session's tokens could not be refreshed; the session is kept: " + _safe(err, sent),
+                        cause=err,
+                        oauth_error=err.oauth_error,
+                    ) from err
+                current, current_version = self.sessions.read(session_id)
+                if current is not None and current.get("refresh_token") != sent:
+                    # Another process rotated the tokens: theirs are kept.
+                    if _fresh(current):
+                        return _token_view(current)
+                    raise OidcError(
+                        "protocol",
+                        "the session's tokens were rotated by another process meanwhile; try again",
+                        cause=err,
+                        oauth_error=err.oauth_error,
+                    ) from err
+                # By compare-and-set on the version just read; nothing is removed when that read
+                # found nothing (or nothing this process can open).
+                removed = current is not None and current_version is not None
+                if removed:
+                    self._forget_held(session_id, current_version)
                 raise OidcError(
                     "protocol",
-                    f"the session's tokens could not be refreshed, and the session was removed: {err}",
+                    ("the session's tokens could not be refreshed, and the session was removed: " if removed else
+                     "the session's tokens could not be refreshed, and its entry could not be read again: ")
+                    + _safe(err, sent),
                     cause=err,
                     oauth_error=err.oauth_error,
                 ) from err
-            # Written back only while the session is still there: a store
-            # another process shares may have dropped it during the refresh.
-            if self.sessions.get(session_id) is None:
-                raise OidcError("validation", "the session ended while its tokens were being refreshed")
-            self.sessions.set(session_id, refreshed)
-            return _token_view(refreshed)
+            for _attempt in range(8):
+                if self.sessions.replace(session_id, version, refreshed):
+                    return _token_view(refreshed)
+                current, version = self.sessions.read(session_id)
+                if current is None:
+                    raise OidcError("validation", "the session ended while its tokens were being refreshed")
+                if current.get("refresh_token") != sent:
+                    return _token_view(current)
+            raise OidcError("validation", "the session kept changing while its tokens were being refreshed")
 
     def _session_lock(self, session_id):
         with self._session_locks_guard:
@@ -634,15 +694,34 @@ def _with_query(base, params):
     return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", query, ""))
 
 
+class AuthorizationTransaction(TokenSet):
+    """What authorize() returns: an ordinary dict to the application (keep it until complete),
+    whose repr and str hide state, nonce and code_verifier, and the query of url, which carries
+    state and nonce too."""
+
+    def __repr__(self):
+        shown = redact(dict(self))
+        url = shown.get("url")
+        if isinstance(url, str) and "?" in url:
+            shown["url"] = url.split("?", 1)[0] + "?" + REDACTED
+        return f"AuthorizationTransaction({shown!r})"
+
+    __str__ = __repr__
+
+    def __reduce__(self):
+        # Pickled as a plain dict, so a node running an older release loads it.
+        return (dict, (dict(self),))
+
+
 def _login_from(tokens, claims):
-    login = {
+    login = TokenSet({
         "subject": str(claims.get("sub")),
         "issuer": str(claims.get("iss")),
         "claims": claims,
         "access_token": tokens["access_token"],
         "id_token": tokens.get("id_token") or "",
         "token_type": tokens["token_type"],
-    }
+    })
     for src, dest in (
         ("email", "email"),
         ("name", "name"),
@@ -729,15 +808,40 @@ def _acr_string(value):
     return joined or None
 
 
+def _fresh(login):
+    expires_at = login.get("expires_at")
+    return expires_at is None or float(expires_at) - time.time() > SESSION_TOKEN_MIN_TTL_SEC
+
+
+def _safe(err, *secrets):
+    """An error's text with any of the given secrets taken out."""
+    text = str(err)
+    for secret in secrets:
+        if secret:
+            text = text.replace(str(secret), "<redacted>")
+    return text
+
+
+def _session_cache(store, provider, config):
+    if isinstance(store, SessionTokenCache):
+        return store
+    try:
+        return SessionTokenCache(store, cache_key_provider=provider,
+                                 idle_timeout_ms=config.get("idleTimeout"),
+                                 absolute_lifetime_ms=config.get("absoluteLifetime"))
+    except ValueError as err:
+        raise OidcError("config", str(err)) from err
+
+
 def _token_view(login):
-    out = {"access_token": login["access_token"], "token_type": login["token_type"]}
+    out = TokenSet(access_token=login["access_token"], token_type=login["token_type"])
     if login.get("expires_at") is not None:
         out["expires_at"] = login["expires_at"]
     return out
 
 
 def _credentials_from(tokens):
-    out = {"access_token": tokens["access_token"], "token_type": tokens["token_type"]}
+    out = TokenSet(access_token=tokens["access_token"], token_type=tokens["token_type"])
     if tokens.get("expires_in") is not None:
         out["expires_at"] = time.time() + float(tokens["expires_in"])
     if tokens.get("scope"):

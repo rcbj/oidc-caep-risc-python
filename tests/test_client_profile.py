@@ -608,11 +608,12 @@ def test_session_store_can_be_replaced(stub):
     request = rp.authorize()
     _status, location = _manual(request["url"])
     login = rp.complete(_query(location), request, session_id="s")
-    assert "s" in store.rows
+    # The store is keyed by a hash of the session identifier, never the identifier itself.
+    assert "s" not in store.rows and store.rows
     assert other.access_token_for("s")["access_token"] == login["access_token"]
     other.forget_session("s")
     assert store.rows == {}
-    assert isinstance(RelyingParty.create(_minimal(stub)).sessions, MemorySessionTokenStore)
+    assert isinstance(RelyingParty.create(_minimal(stub)).sessions.store, MemorySessionTokenStore)
 
 
 def test_a_session_without_a_refresh_token_is_removed_when_it_expires(stub):
