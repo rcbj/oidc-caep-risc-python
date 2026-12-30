@@ -231,6 +231,7 @@ class SignalsReceiver:
         self._ack = []
         self._errs = {}
         self._windows = _FailureWindows()
+        self._set_iat = None  # the iat of the SET being handled; the poll thread only
         self._removal_retry_sec = float(token_removal_retry_sec)
         self._retry_tolerance_sec = float(retry_clock_tolerance_sec)
         self._retries = _LocalRetries(self._log)
@@ -553,6 +554,9 @@ class SignalsReceiver:
         if not isinstance(events, dict) or not events:
             raise OidcError("validation", "the SET carries no events")
         # Toward revocation: a retry also ends what was created up to the tolerance after it.
+        raw_iat = payload.get("iat")
+        # A SET this old is past the bound however this process remembers its jti.
+        self._set_iat = float(raw_iat) if isinstance(raw_iat, (int, float)) and not isinstance(raw_iat, bool) else None
         arrived = self._windows.seen(jti)
         when = _set_time(payload, time.time() if arrived is None else arrived) + self._retry_tolerance_sec
         for event_type, body in events.items():
@@ -618,7 +622,8 @@ class SignalsReceiver:
         except Exception as err:
             now = time.time()
             first = self._windows.first(jti, now)
-            if now - first < self._removal_retry_sec:
+            old = self._set_iat is not None and now - self._set_iat > self._removal_retry_sec
+            if now - first < self._removal_retry_sec and not old:
                 raise _TokenRemovalPending(
                     f"removing cached tokens for {event_type} failed ({type(err).__name__}); it is tried again"
                 ) from err

@@ -1312,3 +1312,17 @@ def test_running_out_of_the_retry_budget_is_logged_once():
     small.add("e", failing, float("inf"))
     small.run(0.0)
     assert len(log.warnings) == 1, "a list within the budget logs nothing"
+
+
+def test_a_set_older_than_the_redelivery_bound_goes_straight_to_the_local_retry_list(signals):
+    stub, rp_a = signals["stub"], signals["a"]
+
+    def down(**_kwargs):
+        raise ConnectionError("the store is down")
+
+    rp_a.sessions.revoke = down
+    jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub), iat=int(time.time()) - 16 * 60)
+    signals["receiver"].poll_once()
+    signals["receiver"].poll_once()
+    assert jti in stub["errs"] and jti not in stub["acked"], "refused at its first failure"
+    assert len(signals["receiver"]._retries) == 1

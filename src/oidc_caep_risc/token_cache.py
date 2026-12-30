@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 # SPDX-License-Identifier: MIT
-"""Sealed cache entries: AES-256-GCM envelopes, hashed slot keys, lifetimes, compare-and-set.
+"""Sealed session-state entries: AES-256-GCM envelopes, hashed slot keys, lifetimes, compare-and-set.
 
 What a store holds under a slot is a record, a JSON-serializable dict:
 
@@ -529,20 +529,27 @@ class SealedCache:
         """The live entries listed under one index name. Stale listings are dropped.
 
         An entry under a key this process does not hold keeps its listing (a process that holds
-        the key reads it) and is left out; with strict it raises KeyUnavailableError instead, so
-        a caller that must find every entry (a revocation) is never told of fewer."""
+        the key reads it) and is left out; with strict, once every listed entry has been read,
+        KeyUnavailableError is raised carrying .found (the entries it could read) and
+        .unreadable (the slots it could not), so a caller that must find every entry (a
+        revocation) acts on what it read and knows the rest remain."""
         out = []
+        unreadable = []
         for slot in self.slots_for(kind, value):
             body, version = self._read_slot(slot)
             if body is None and version is not None:
-                if strict:
-                    raise KeyUnavailableError("an entry is sealed under a key this process does not hold")
+                unreadable.append(slot)
                 continue
             entry, _version = self._checked(slot, touch=False)
             if entry is None:
                 self._edit_index(index_slot(self._provider, kind, str(value)), remove=slot, name=(kind, str(value)))
             else:
                 out.append(entry)
+        if strict and unreadable:
+            err = KeyUnavailableError(f"{len(unreadable)} listed entries are sealed under a key this process does not hold")
+            err.found = out
+            err.unreadable = unreadable
+            raise err
         return out
 
     def replace(self, key, expected_version, entry):
