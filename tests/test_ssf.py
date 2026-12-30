@@ -483,3 +483,27 @@ def test_an_account_wide_event_naming_only_a_session_ends_every_session_of_its_o
         assert sorted(ended) == (["L-o1", "L-o2"] if owned else ["L-o1"])
     finally:
         own["close"]()
+
+
+@pytest.mark.parametrize("verified", [True, False, None])
+def test_an_email_is_matched_only_when_verified(verified):
+    from oidc_caep_risc import tracked_from_login
+
+    claims = {"sub": "urn:uuid:eve"} if verified is None else {"sub": "urn:uuid:eve", "email_verified": verified}
+    login = {"subject": "urn:uuid:eve", "email": "eve@example.com", "sid": "IDP-E1", "claims": claims}
+    session = tracked_from_login("L-e1", login)
+    assert ("email" in session) is (verified is True)
+    own = _start_transmitter()
+    try:
+        ended = []
+        receiver = SignalsReceiver(transmitter=own["url"], headers=lambda: {"authorization": "Bearer app-token"},
+                                   on_end_sessions=lambda ids, event: ended.extend(ids), poll_interval_ms=60_000,
+                                   log=_Quiet())
+        receiver.start()
+        receiver.stop()
+        receiver.track(session)
+        _deliver(own, EVENT["accountDisabled"], {"format": "email", "email": "eve@example.com"})
+        receiver.poll_once()
+        assert ended == (["L-e1"] if verified is True else [])
+    finally:
+        own["close"]()

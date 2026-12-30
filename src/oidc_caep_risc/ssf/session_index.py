@@ -107,9 +107,12 @@ def _stamp(value):
 
 
 def tracked_from_login(local_id, login, expires_at=None):
-    """What an OpenID Connect sign-in says about the session, for the index."""
+    """What an OpenID Connect sign-in says about the session, for the index. The email is
+    recorded only when the ID token's claims carry email_verified true, so an event naming an
+    email never ends the session of someone who merely claimed it."""
     session = {"local_id": local_id, "person": login.get("subject")}
-    if login.get("email"):
+    claims = login.get("claims") if isinstance(login.get("claims"), dict) else {}
+    if isinstance(login.get("email"), str) and login["email"] and claims.get("email_verified") is True:
         session["email"] = login["email"]
     if login.get("sid"):
         session["idp_session"] = login["sid"]
