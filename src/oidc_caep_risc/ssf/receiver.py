@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """A Shared Signals receiver: one poll stream of CAEP and RISC events (RFC 8936)."""
 
+import inspect
 import json
 import math
 import re
@@ -13,6 +14,7 @@ from ..backchannel import send
 from ..discovery import well_known_urls
 from ..errors import OidcError
 from ..pep import POLICIES_CHANGED_EVENT, application_of, stream_state, wants_events
+from ..token_cache import KeyUnavailableError
 from .events import DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_TOKEN_REMOVING_EVENTS, EVENT, subject_of
 from .jws import verify_compact_jws
 from .session_index import MemorySessionIndex
@@ -120,11 +122,15 @@ class _LocalRetries:
 class _FailureWindows:
     """jti -> when removing what its SET ends first failed, kept until the whole SET is handled.
     At most LOCAL_RETRIES_MAX, the oldest evicted first; a jti evicted from it that fails again
-    is treated as past the bound. The poll thread only."""
+    is treated as past the bound. Also holds, per jti and event type, the entries a
+    revocation could not read when its listings were first read (listed()) and the owners of
+    a session the event names (owners()), dropped with the jti. The poll thread only."""
 
     def __init__(self, limit=LOCAL_RETRIES_MAX):
         self._first = OrderedDict()
-        self._evicted = OrderedDict()
+        self._evicted = OrderedDict()  # jti -> whether the loss of its listing is still to be logged
+        self._listed: dict = {}
+        self._owners: dict = {}
         self._limit = limit
 
     def first(self, jti, now):
@@ -136,6 +142,8 @@ class _FailureWindows:
             return float("-inf")
         while len(self._first) >= self._limit:
             old, _when = self._first.popitem(last=False)
+            self._listed.pop(old, None)
+            self._owners.pop(old, None)
             self._evicted[old] = True
             while len(self._evicted) > self._limit:
                 self._evicted.popitem(last=False)
@@ -146,9 +154,47 @@ class _FailureWindows:
         """When removing what the SET ends first failed, or None."""
         return None if jti is None else self._first.get(jti)
 
+    def listed(self, jti, event_type, listed, now):
+        """(the listing a retry judges, whether the jti was lost, whether that is not logged
+        yet). listed is this attempt's (slot, generation) pairs, or None when a listing itself
+        could not be read. The first listing that could be read is kept, a None is replaced by
+        it, and a jti this process stopped tracking gets None and lost: what it listed is
+        unknown, and is never taken afresh. The record of an evicted jti is itself bounded
+        (LOCAL_RETRIES_MAX): after that many more evictions the jti is unknown here again, and
+        a failure of it starts a fresh window and a fresh listing."""
+        if self.first(jti, now) == float("-inf"):
+            unlogged = bool(self._evicted.get(jti))
+            if jti in self._evicted:
+                self._evicted[jti] = False
+            return None, True, unlogged
+        held = self._listed.setdefault(jti, {})
+        if held.get(event_type) is None:
+            held[event_type] = None if listed is None else list(listed)
+        return held[event_type], False, False
+
+    def owners(self, jti, event_type, owners):
+        """The union of the owners found for this jti and event type on every delivery, so a
+        delivery after the sessions were ended still has them."""
+        if jti is None:
+            return list(owners)
+        held = self._owners.setdefault(jti, {}).setdefault(event_type, [])
+        held.extend(one for one in owners if one not in held)
+        return list(held)
+
     def done(self, jti):
         self._first.pop(jti, None)
         self._evicted.pop(jti, None)
+        self._listed.pop(jti, None)
+        self._owners.pop(jti, None)
+
+
+def _accepts(function, name) -> bool:
+    """Whether function takes a keyword argument called name (or any, by **kwargs)."""
+    try:
+        parameters = inspect.signature(function).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(one.name == name or one.kind is inspect.Parameter.VAR_KEYWORD for one in parameters)
 
 
 def _failed_for(now, first):
@@ -580,7 +626,7 @@ class SignalsReceiver:
         for event_type, body in events.items():
             subject = subject_of(payload.get("sub_id") if payload.get("sub_id") is not None else (body or {}).get("subject"), self._config["issuer"])
             # Read before the sessions are ended, which takes them out of the index.
-            owners = self._sid_owners(event_type, subject)
+            owners = self._windows.owners(jti, event_type, self._sid_owners(event_type, subject))
             sessions = self._sessions_for(event_type, subject)
             ends = event_type in self._end_on and len(sessions) > 0
             event = {
@@ -695,12 +741,46 @@ class SignalsReceiver:
             "session_only": event_type == EVENT["sessionRevoked"] and bool(subject.get("idpSession")),
         }
         if owners and names["idp_session"] and not names["session_only"] and not names["person"] \
-                and not names["email"]:
+                and not names["email"] and _accepts(revoke, "owners"):
             names["owners"] = list(owners)
         later = time.time() if when is None else when
-        removed = self._removing(jti, event_type, lambda: revoke(**names),
-                                 lambda: revoke(**names, created_before=later))
+        if not _accepts(revoke, "judged"):
+            # An application's own revoke: the same cut-off on every attempt.
+            removed = self._removing(jti, event_type, lambda: revoke(**names, created_before=later),
+                                     lambda: revoke(**names, created_before=later))
+            return 0 if removed is _QUEUED else (removed or 0)
+        cell = {"listed": None, "lost": False}
+
+        def attempt():
+            try:
+                return revoke(**names, created_before=later)
+            except Exception as err:
+                # What it could not read is taken when a listing is first read for the event.
+                read = isinstance(err, KeyUnavailableError) and getattr(err, "listings_read", False)
+                pairs = [tuple(one) for one in (getattr(err, "unreadable", None) or [])] if read else None
+                cell["listed"], cell["lost"], unlogged = self._windows.listed(
+                    jti, ("tokens", event_type), pairs, time.time())
+                if unlogged:
+                    self._log.warn(f"ssf: SET {jti} ({event_type}) is no longer tracked here; the cached "
+                                   "sign-ins it could not read are kept, and its retry waits until its deadline")
+                raise
+
+        removed = self._removing(jti, event_type, attempt, lambda: self._retried_revoke(revoke, names, later, cell))
         return 0 if removed is _QUEUED else (removed or 0)
+
+    def _retried_revoke(self, revoke, names, later, cell):
+        """A local retry of a token removal: the entries it could not read that were listed when
+        a listing was first read are deleted while each is still that sign-in; one not on that
+        list is kept. With no listing read yet, the first retry that reads one takes it and
+        judges it in the same run, unless the event's jti was lost."""
+        if cell["listed"] is None:
+            try:
+                return revoke(**names, created_before=later)
+            except KeyUnavailableError as err:
+                if cell["lost"] or not getattr(err, "listings_read", False):
+                    raise
+                cell["listed"] = [tuple(one) for one in (getattr(err, "unreadable", None) or [])]
+        return revoke(**names, created_before=later, judged=cell["listed"])
 
     def _sessions_for(self, event_type, subject):
         if event_type in (EVENT["verification"], EVENT["streamUpdated"]):
