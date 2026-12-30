@@ -1326,3 +1326,30 @@ def test_a_set_older_than_the_redelivery_bound_goes_straight_to_the_local_retry_
     signals["receiver"].poll_once()
     assert jti in stub["errs"] and jti not in stub["acked"], "refused at its first failure"
     assert len(signals["receiver"]._retries) == 1
+
+
+@pytest.mark.parametrize("iat", [float("inf"), float("-inf"), float("nan")])
+def test_an_iat_that_is_not_a_finite_number_is_refused(signals, iat):
+    stub, rp_a, rp_b = signals["stub"], signals["a"], signals["b"]
+    _seed(rp_b)
+    jti = _deliver(stub, EVENT["accountDisabled"], _alice(stub), iat=iat)
+    signals["receiver"].poll_once()
+    signals["receiver"].poll_once()
+    assert jti in stub["errs"] and "finite" in stub["errs"][jti]["description"]
+    assert rp_a.session("alice-1") is not None and rp_a.session("alice-2") is not None, "it ends nothing"
+
+
+def test_a_strict_lookup_reports_each_entry_it_cannot_read_with_its_version():
+    store = token_cache.MemoryRecordStore()
+    every = {"k1": bytes(range(32)), "k2": bytes(range(32, 64))}
+    index = lambda entry: [("sub", entry["sub"])]  # noqa: E731
+    writer = SealedCache(store, key_provider=token_cache.StaticCacheKeyProvider(every, "k1", bytes(32)),
+                         namespace="t", index=index)
+    writer.set("a", {"sub": "s"})
+    reader = SealedCache(store, key_provider=token_cache.StaticCacheKeyProvider({"k2": every["k2"]}, "k2", bytes(32)),
+                         namespace="t", index=index)
+    with pytest.raises(token_cache.KeyUnavailableError) as raised:
+        reader.entries_by("sub", "s", strict=True)
+    slot = writer.slot("a")
+    assert raised.value.unreadable == [(slot, store.get(slot)["version"])]
+

@@ -531,14 +531,15 @@ class SealedCache:
         An entry under a key this process does not hold keeps its listing (a process that holds
         the key reads it) and is left out; with strict, once every listed entry has been read,
         KeyUnavailableError is raised carrying .found (the entries it could read) and
-        .unreadable (the slots it could not), so a caller that must find every entry (a
-        revocation) acts on what it read and knows the rest remain."""
+        .unreadable (a (slot, version) pair for each it could not), so a caller that must find
+        every entry (a revocation) acts on what it read and knows the rest remain, as they
+        were when it looked."""
         out = []
         unreadable = []
         for slot in self.slots_for(kind, value):
             body, version = self._read_slot(slot)
             if body is None and version is not None:
-                unreadable.append(slot)
+                unreadable.append((slot, version))
                 continue
             entry, _version = self._checked(slot, touch=False)
             if entry is None:
